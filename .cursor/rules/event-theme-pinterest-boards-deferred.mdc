@@ -1,0 +1,40 @@
+---
+description: Deferred — connect Pinterest boards to event themes (post-v1)
+globs: closet/Outfit Views/Calendar Views/EventAddView.swift,closet/Outfit Views/Calendar Views/EventDetailView.swift,closet/Services/SupabaseService.swift
+alwaysApply: false
+---
+
+# Deferred: Pinterest boards on event themes
+
+**Status:** Deferred until after v1 ships. Do **not** implement now.
+
+## Product (locked)
+
+- Connect Pinterest **once per user**; pick **one board per event**.
+- **Host only** connects the account and links boards.
+- Keep free-text **Theme**; Pinterest board is **optional** alongside it.
+- Support **public and secret** boards.
+- **Invitees** (pending + accepted) can see the linked board / pins.
+- **Disconnect** Pinterest → remove connected boards from **all** of that user’s event themes.
+- v1 of this feature: connect + list boards + attach board id (pin gallery / richer UI can follow).
+- Entry chrome TBD at implement time: pin on Theme sheet vs Theme row on Event Add/Detail.
+
+## Eng (locked)
+
+- Pinterest trial access approved.
+- App ID: `1602697` (client secret → Supabase Edge Function secrets only; never in the iOS app or chat).
+- OAuth: **Authorization Code** + continuous refresh tokens.
+- Redirect: custom scheme best practice (e.g. `closetapp://pinterest-oauth`) via existing deep-link / `DeepLinkRouter` patterns.
+- Token exchange + refresh on a **Supabase Edge Function** (same pattern as `send-push`); store tokens server-side keyed by `user_id`.
+- Suggested scopes: `boards:read`, `boards:read_secret`, `pins:read`, `pins:read_secret`, and likely `user_accounts:read`.
+
+## Data model (suggested when building)
+
+- `user_pinterest_accounts` (tokens, Pinterest user id, connected-at).
+- Event field or join for optional `pinterest_board_id` / board metadata (keep `events.theme` text).
+- Disconnect clears board links on events owned by that user.
+
+## Related
+
+- Event Theme today is free text only (`EventAddView` Theme sheet / `event.theme`).
+- Invitee preview may need board/pin visibility rules when this ships.
