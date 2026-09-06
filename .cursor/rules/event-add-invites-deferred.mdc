@@ -1,0 +1,20 @@
+---
+description: Deferred — Invites row/sheet on Event Add (child-context draft)
+globs: closet/Outfit Views/Calendar Views/EventAddView.swift,closet/Outfit Views/Calendar Views/EventDetailView.swift
+alwaysApply: false
+---
+
+# Deferred: Event Add invites
+
+**Status:** Hidden on Event Add. Invites live on **Event Detail** only for now.
+
+## Why
+
+Event Add uses a **child Core Data context** so drafts are not persisted until Save. Inviting friends requires a real event id + store/sync (`ensureEventSavedForInvite`), which forced an early persist and broke the draft model.
+
+## Revisit when
+
+- Re-show **Invite** row + `EventParticipantsSheet` on Event Add without pushing the full draft to the store early, **or**
+- Accept an explicit “save to invite” moment that still feels intentional (not silent auto-save).
+
+Until then: keep Add WHO to privacy + participant roster readout; hosts invite from Detail after Save.

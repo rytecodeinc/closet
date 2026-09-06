@@ -1,0 +1,39 @@
+---
+description: Deferred — event wardrobe options sync, Detail/Invitee, reactions backend
+globs: closet/Outfit Views/Calendar Views/EventAddView.swift,closet/Outfit Views/Calendar Views/EventWardrobeOptions.swift,closet/Outfit Views/Calendar Views/EventWardrobeOptionCellChrome.swift,closet/Outfit Views/Calendar Views/EventDetailView.swift,closet/Outfit Views/Calendar Views/EventInviteeView.swift,closet/Services/SyncEngine+Events.swift
+alwaysApply: false
+---
+
+# Deferred: event wardrobe options (sync + reactions + surfaces)
+
+**Shipped locally (Event Add):** `EventWardrobeOption` Core Data; Wearing/Deciding segmented picker; Wearing = closet mosaic/placeholder; Deciding = 2×2 grid (no page switcher); per-slot hanger finalize + overflow menu + **local-only** reaction radial (heart / thumbs); Deciding toolbar expand opens fullscreen option swipe (image/mosaic only); finalize → single look. SQL: `SUPABASE_EVENT_WARDROBE_OPTIONS.sql`. Shared chrome: `EventWardrobeOptionCellChrome.swift`.
+
+## Locked product (do not re-litigate without asking)
+
+### Who sees / reacts to Deciding options
+- Event **participants** (host + invitees who can see the event).
+- If event visibility is **friends** or **public**, those viewers can see/react as well.
+
+### Reactions
+- **One reaction per user per option**; replaceable; clearable.
+- Presets for now: **heart**, **thumbs up**, **thumbs down**.
+- Collapsed control: default **smiling face**; else show the **selected** reaction. Control sits **bottom-trailing**; radial opens **up and left**.
+- Surfaces: **Event Add**, **Event Detail**, **Invitee** (when those surfaces show Deciding options).
+- Soft-delete reactions with the option (and sync with options).
+- **Ship with options sync** (no orphan cloud reactions before options sync).
+- **Notifications:** yes when someone reacts to an option; **not** when the host reacts to their own option.
+
+### UI status
+- Reaction UI on Add is **local stub only** until UI is finalized, then wire backend + sync + notifications.
+- Detail / Invitee Deciding grids + reaction chrome still need parity (options not on those surfaces yet).
+
+## Still parked
+
+1. **Cloud sync** — push/pull `event_wardrobe_options` (+ item/outfit joins) in `SyncEngine+Events` after SQL is applied; then reaction table/API with soft-delete.
+2. **Event Detail / Invitee** — Deciding options grid + reaction/menu chrome (read policies: guests react; host menu actions as on Add).
+3. **Reaction backend** — persist, RLS for participants + friends/public, replace/clear, soft-delete with option, notify non-self (skip host’s own reaction).
+4. **Calendar thumbnail** — first chosen / max first four grid style when options ship on calendar surfaces.
+
+## When done
+
+Remove this rule (or shrink to remaining bullets).
