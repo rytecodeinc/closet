@@ -35,6 +35,15 @@ struct EventInviteeView: View {
         EdgeInsets(top: 5, leading: 20, bottom: 5, trailing: 20)
     }
 
+    /// Only entries with a displayable image count as host wardrobe content.
+    private var hostWardrobeImageURLs: [URL] {
+        wardrobeEntries.compactMap(\.imageURL)
+    }
+
+    private var hasHostWardrobeContent: Bool {
+        !hostWardrobeImageURLs.isEmpty
+    }
+
     var body: some View {
         Group {
             if isLoading {
@@ -135,7 +144,7 @@ struct EventInviteeView: View {
                 Section {
                     if isWhenExpanded, let value = dateTimeCombinedLine(preview) {
                         detailFieldRow(
-                            label: "Date & Time",
+                            label: "Date",
                             value: value,
                             caption: isAllDay(preview) ? "All-day" : nil,
                             allowsMultiline: !isAllDay(preview) && value.contains("\n"),
@@ -176,38 +185,36 @@ struct EventInviteeView: View {
         .contentMargins(.top, 0, for: .scrollContent)
     }
 
+    /// Edge-to-edge hero matching Event Detail wearing chrome (read-only).
     private var hostWardrobeHero: some View {
         Color(.systemBackground)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                if wardrobeEntries.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "tshirt")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-                        Text("Host hasn’t added outfits yet")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(.horizontal)
+                if hasHostWardrobeContent {
+                    EventInviteWardrobeMosaic(urls: Array(hostWardrobeImageURLs.prefix(4)))
                 } else {
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.flexible(), spacing: 8),
-                            GridItem(.flexible(), spacing: 8)
-                        ],
-                        spacing: 8
-                    ) {
-                        ForEach(wardrobeEntries.prefix(4)) { entry in
-                            EventInviteWardrobeThumb(url: entry.imageURL)
+                    Rectangle()
+                        .fill(Color(.secondarySystemBackground))
+                        .overlay {
+                            VStack(spacing: 10) {
+                                Image(systemName: "plus")
+                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 28, weight: .medium))
+                                Text("No items or outfits")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
+                            }
                         }
-                    }
-                    .padding(12)
                 }
             }
             .clipped()
-            .accessibilityLabel("Host wardrobe preview")
+            .accessibilityLabel(
+                hasHostWardrobeContent
+                    ? "Host wardrobe preview"
+                    : "No items or outfits"
+            )
     }
 
     private var acceptDeclineBar: some View {
@@ -216,7 +223,9 @@ struct EventInviteeView: View {
                 showDeclineConfirm = true
             } label: {
                 Text("Decline")
+                    .fontWeight(.semibold)
                     .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
             }
             .buttonStyle(.bordered)
             .disabled(isResponding)
@@ -224,15 +233,24 @@ struct EventInviteeView: View {
             Button {
                 Task { await respond(accept: true) }
             } label: {
-                if isResponding {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                } else {
-                    Text("Accept")
-                        .frame(maxWidth: .infinity)
+                Group {
+                    if isResponding {
+                        ProgressView()
+                            .tint(.white)
+                    } else {
+                        Text("Accept")
+                            .fontWeight(.semibold)
+                    }
                 }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.cayenne.gradient)
+                )
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.plain)
             .disabled(isResponding)
         }
         .padding(.horizontal, 16)
@@ -376,7 +394,7 @@ struct EventInviteeView: View {
         isResponding = false
     }
 
-    // MARK: - Formatting
+    // MARK: - Formatting (match EventDetailView)
 
     private func trimmed(_ value: String?) -> String? {
         let t = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -396,7 +414,8 @@ struct EventInviteeView: View {
             && (endComponents.hour == 0 && endComponents.minute == 0)
     }
 
-    private func compactTime(_ date: Date) -> String {
+    /// Compact time like "9AM" / "9:30AM" — omits :00 minutes.
+    private func compactTime(_ date: Date, includePeriod: Bool = true) -> String {
         let calendar = Calendar.current
         let hour24 = calendar.component(.hour, from: date)
         let minute = calendar.component(.minute, from: date)
@@ -404,7 +423,7 @@ struct EventInviteeView: View {
         if hour12 == 0 { hour12 = 12 }
         var text = "\(hour12)"
         if minute != 0 { text += String(format: ":%02d", minute) }
-        text += hour24 < 12 ? "AM" : "PM"
+        if includePeriod { text += hour24 < 12 ? "AM" : "PM" }
         return text
     }
 
@@ -419,12 +438,21 @@ struct EventInviteeView: View {
         let endDate = preview.endDate ?? startDate
         let formatter = DateFormatter()
         formatter.dateFormat = "EEE, MMM d"
+        let calendar = Calendar.current
         if isAllDay(preview) {
             let startText = formatter.string(from: startDate)
-            if Calendar.current.isDate(startDate, inSameDayAs: endDate) {
+            if calendar.isDate(startDate, inSameDayAs: endDate) {
                 return startText
             }
             return "\(startText) – \(formatter.string(from: endDate))"
+        }
+        if calendar.isDate(startDate, inSameDayAs: endDate) {
+            let samePeriod =
+                (calendar.component(.hour, from: startDate) < 12)
+                == (calendar.component(.hour, from: endDate) < 12)
+            let startTime = compactTime(startDate, includePeriod: !samePeriod)
+            let endTime = compactTime(endDate, includePeriod: true)
+            return "\(formatter.string(from: startDate)) · \(startTime) - \(endTime)"
         }
         return "\(dateTimeLine(for: startDate))\n\(dateTimeLine(for: endDate))"
     }
@@ -447,8 +475,7 @@ struct EventInviteeView: View {
         let name = trimmed(preview.location) ?? ""
         let address = trimmed(preview.fullAddress) ?? ""
         if !name.isEmpty, !address.isEmpty { return "\(name)\n\(address)" }
-        if !address.isEmpty { return address }
-        return name
+        return !name.isEmpty ? name : address
     }
 
     private func mapsQueryAddress(_ preview: EventInvitePreview) -> String? {
@@ -456,12 +483,74 @@ struct EventInviteeView: View {
     }
 }
 
-private struct EventInviteWardrobeThumb: View {
-    let url: URL?
+/// Edge-to-edge remote mosaic (1 / 2 / 2×2) matching `EventSelectedItemsDisplayArea`.
+private struct EventInviteWardrobeMosaic: View {
+    let urls: [URL]
+    private let gap: CGFloat = 1
 
     var body: some View {
-        Color(.systemGray6)
-            .aspectRatio(1, contentMode: .fit)
+        GeometryReader { geo in
+            let layout = Self.gridLayout(for: urls.count)
+            let cell = Self.cellSide(
+                in: geo.size,
+                columns: layout.columns,
+                rows: layout.rows,
+                gap: gap
+            )
+            let gridWidth = cell * CGFloat(layout.columns) + gap * CGFloat(max(layout.columns - 1, 0))
+            let gridHeight = cell * CGFloat(layout.rows) + gap * CGFloat(max(layout.rows - 1, 0))
+
+            VStack(spacing: gap) {
+                ForEach(0..<layout.rows, id: \.self) { row in
+                    HStack(spacing: gap) {
+                        ForEach(0..<layout.columns, id: \.self) { column in
+                            let index = row * layout.columns + column
+                            if index < urls.count {
+                                EventInviteWardrobeThumb(url: urls[index], clipsRounded: false)
+                                    .frame(width: cell, height: cell)
+                            } else {
+                                Color(.systemBackground)
+                                    .frame(width: cell, height: cell)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(width: gridWidth, height: gridHeight)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
+        }
+    }
+
+    private static func gridLayout(for count: Int) -> (columns: Int, rows: Int) {
+        guard count > 0 else { return (1, 1) }
+        switch count {
+        case 1: return (1, 1)
+        case 2: return (2, 1)
+        default: return (2, 2)
+        }
+    }
+
+    private static func cellSide(
+        in size: CGSize,
+        columns: Int,
+        rows: Int,
+        gap: CGFloat
+    ) -> CGFloat {
+        guard columns > 0, rows > 0, size.width > 0, size.height > 0 else { return 0 }
+        let widthGaps = gap * CGFloat(max(columns - 1, 0))
+        let heightGaps = gap * CGFloat(max(rows - 1, 0))
+        let byWidth = (size.width - widthGaps) / CGFloat(columns)
+        let byHeight = (size.height - heightGaps) / CGFloat(rows)
+        return max(0, floor(min(byWidth, byHeight)))
+    }
+}
+
+private struct EventInviteWardrobeThumb: View {
+    let url: URL?
+    var clipsRounded: Bool = true
+
+    var body: some View {
+        Color(.systemBackground)
             .overlay {
                 if let url {
                     AsyncImage(url: url) { phase in
@@ -469,16 +558,35 @@ private struct EventInviteWardrobeThumb: View {
                         case .success(let image):
                             image.resizable().scaledToFill()
                         case .failure:
-                            Image(systemName: "photo").foregroundStyle(.secondary)
+                            Color(.secondarySystemBackground)
+                                .overlay {
+                                    Image(systemName: "photo").foregroundStyle(.secondary)
+                                }
                         default:
-                            ProgressView().scaleEffect(0.7)
+                            Color(.secondarySystemBackground)
+                                .overlay { ProgressView().scaleEffect(0.7) }
                         }
                     }
                 } else {
-                    Image(systemName: "photo").foregroundStyle(.secondary)
+                    Color(.secondarySystemBackground)
+                        .overlay {
+                            Image(systemName: "photo").foregroundStyle(.secondary)
+                        }
                 }
             }
             .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .modifier(EventInviteThumbClipModifier(clipsRounded: clipsRounded))
+    }
+}
+
+private struct EventInviteThumbClipModifier: ViewModifier {
+    let clipsRounded: Bool
+
+    func body(content: Content) -> some View {
+        if clipsRounded {
+            content.clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        } else {
+            content
+        }
     }
 }

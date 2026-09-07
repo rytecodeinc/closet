@@ -152,17 +152,26 @@ struct EventOutfitSelectionView: View {
         guard let id = outfit.id else { return }
         if selectedOutfitIDs.contains(id) {
             selectedOutfitIDs.remove(id)
-            // Also remove from event immediately
             event.removeFromOutfits(outfit)
         } else {
-            selectedOutfitIDs.insert(id)
+            // Wearing allows one outfit.
+            if let previousIDs = event.outfits as? Set<Outfit> {
+                for previous in previousIDs where previous.id != id {
+                    event.removeFromOutfits(previous)
+                }
+            }
+            selectedOutfitIDs = [id]
         }
     }
     
     // MARK: - Save selection to event
     private func saveSelectedOutfits() {
-        let selectedOutfits = outfits.filter { selectedOutfitIDs.contains($0.id ?? UUID()) }
-        for outfit in selectedOutfits {
+        if let existing = event.outfits as? Set<Outfit> {
+            for outfit in existing {
+                event.removeFromOutfits(outfit)
+            }
+        }
+        if let outfit = outfits.first(where: { selectedOutfitIDs.contains($0.id ?? UUID()) }) {
             event.addToOutfits(outfit)
         }
         syncEventUserIdFromLinkedEntities(event)

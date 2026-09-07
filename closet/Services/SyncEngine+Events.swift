@@ -98,6 +98,10 @@ extension SyncEngine {
             guard let event = try ctx.existingObject(with: objectID) as? Event,
                   let eventId = event.id else { return nil }
 
+            // View-context saves (e.g. cleared wearing outfit) do not merge into syncContext.
+            // Without a store refresh, we can skip sync or re-push stale event_outfits joins.
+            ctx.refresh(event, mergeChanges: false)
+
             syncEventUserIdFromLinkedEntities(event)
             if event.userId == nil || event.userId?.isEmpty == true {
                 event.userId = userId.uuidString
@@ -304,12 +308,31 @@ extension SyncEngine {
 
         let desiredItemIds = Self.normalizedUUIDStringSet(orderedItemIds)
         if allowRemoteJoinDeletes {
-            for idToDelete in existingItemIds.subtracting(desiredItemIds) {
-                try? await supabase.supabaseClient.from("event_items")
-                    .delete()
-                    .eq("event_id", value: eventId.uuidString)
-                    .eq("item_id", value: idToDelete)
-                    .execute()
+            if desiredItemIds.isEmpty {
+                // Cleared wardrobe: delete every join for this event (avoids stale per-id diffs).
+                do {
+                    try await supabase.supabaseClient.from("event_items")
+                        .delete()
+                        .eq("event_id", value: eventId.uuidString)
+                        .execute()
+                } catch {
+                    allSucceeded = false
+                    print("⚠️ Failed to clear event_items for \(eventId.uuidString): \(error.localizedDescription)")
+                }
+            } else {
+                for idToDelete in existingItemIds.subtracting(desiredItemIds) {
+                    guard let deleteUUID = UUID(uuidString: idToDelete) else { continue }
+                    do {
+                        try await supabase.supabaseClient.from("event_items")
+                            .delete()
+                            .eq("event_id", value: eventId.uuidString)
+                            .eq("item_id", value: deleteUUID.uuidString)
+                            .execute()
+                    } catch {
+                        allSucceeded = false
+                        print("⚠️ Failed to delete event_items \(idToDelete): \(error.localizedDescription)")
+                    }
+                }
             }
         }
 
@@ -342,17 +365,40 @@ extension SyncEngine {
 
         let desiredOutfitIds = Self.normalizedUUIDStringSet(Array(outfitIds))
         if allowRemoteJoinDeletes {
-            for idToDelete in existingOutfitIds.subtracting(desiredOutfitIds) {
-                try? await supabase.supabaseClient.from("event_outfits")
-                    .delete()
-                    .eq("event_id", value: eventId.uuidString)
-                    .eq("outfit_id", value: idToDelete)
-                    .execute()
+            if desiredOutfitIds.isEmpty {
+                // Cleared wearing look: drop all remote outfits for this event.
+                do {
+                    try await supabase.supabaseClient.from("event_outfits")
+                        .delete()
+                        .eq("event_id", value: eventId.uuidString)
+                        .execute()
+                } catch {
+                    allSucceeded = false
+                    print("⚠️ Failed to clear event_outfits for \(eventId.uuidString): \(error.localizedDescription)")
+                }
+            } else {
+                for idToDelete in existingOutfitIds.subtracting(desiredOutfitIds) {
+                    guard let deleteUUID = UUID(uuidString: idToDelete) else { continue }
+                    do {
+                        try await supabase.supabaseClient.from("event_outfits")
+                            .delete()
+                            .eq("event_id", value: eventId.uuidString)
+                            .eq("outfit_id", value: deleteUUID.uuidString)
+                            .execute()
+                    } catch {
+                        allSucceeded = false
+                        print("⚠️ Failed to delete event_outfits \(idToDelete): \(error.localizedDescription)")
+                    }
+                }
             }
         }
 
         for outfitId in desiredOutfitIds {
-            let junction = EventOutfitJunction(eventId: eventId.uuidString, outfitId: outfitId)
+            guard let outfitUUID = UUID(uuidString: outfitId) else { continue }
+            let junction = EventOutfitJunction(
+                eventId: eventId.uuidString,
+                outfitId: outfitUUID.uuidString
+            )
             do {
                 try await supabase.supabaseClient.from("event_outfits")
                     .upsert(junction, onConflict: "event_id,outfit_id")

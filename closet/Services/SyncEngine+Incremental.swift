@@ -162,6 +162,9 @@ extension SyncEngine {
             request.fetchLimit = 1
             guard let refreshed = try ctx.fetch(request).first else { return nil }
 
+            // View-context saves do not merge into syncContext — reload before dirty checks / push.
+            ctx.refresh(refreshed, mergeChanges: false)
+
             if refreshed.userId == nil || refreshed.userId?.isEmpty == true {
                 refreshed.userId = userId.uuidString
                 try ctx.save()
