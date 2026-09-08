@@ -153,13 +153,20 @@ enum EventTripDayWardrobe {
     }
 
     private static func clearWardrobe(on event: Event) {
-        if let existingItems = event.items as? NSOrderedSet {
+        if let existingItems = event.items as? NSOrderedSet, existingItems.count > 0 {
             event.removeFromItems(existingItems)
         }
-        if let existingOutfits = event.outfits as? Set<Outfit> {
-            for outfit in existingOutfits {
-                event.removeFromOutfits(outfit)
-            }
+        // Prefer KVC mutable set clear so child-context relationship removals propagate on save.
+        event.mutableSetValue(forKey: "outfits").removeAllObjects()
+    }
+
+    /// Clears items and outfits on an event or day OOTD (does not soft-delete the event).
+    static func clearItemsAndOutfits(on event: Event) {
+        clearWardrobe(on: event)
+        setUpdatedAt(event)
+        // Force a cloud push even if syncContext still holds a stale syncedAt snapshot.
+        if event.entity.attributesByName["syncedAt"] != nil {
+            event.setValue(nil, forKey: "syncedAt")
         }
     }
 
@@ -393,14 +400,27 @@ extension Event {
 
     /// Thumbnail for a calendar day: trip day OOTD when this is a multi-day parent, else this event’s own.
     func wardrobeThumbnailImage(for day: Date, in context: NSManagedObjectContext) -> UIImage? {
+        for thumb in wardrobeThumbnails(for: day, in: context) {
+            switch thumb {
+            case .outfit(let outfit):
+                if let data = outfit.image, let image = UIImage(data: data) { return image }
+            case .item(let item):
+                if let image = item.calendarPreviewImage { return image }
+            }
+        }
+        return nil
+    }
+
+    /// Full wearing mosaic for a calendar day (outfits + all loose items), matching event wardrobe UI.
+    func wardrobeThumbnails(for day: Date, in context: NSManagedObjectContext) -> [EventSelectedThumbnail] {
         if isTripLinkedDayOOTD {
-            return calendarThumbnailImage
+            return EventTripDayWardrobe.thumbnails(for: self)
         }
         guard spansMultipleCalendarDays,
               let parentId = id,
               let userId = userId,
               !userId.isEmpty else {
-            return calendarThumbnailImage
+            return EventTripDayWardrobe.thumbnails(for: self)
         }
         if let dayOOTD = EventTripDayWardrobe.findDayOOTD(
             parentEventId: parentId,
@@ -408,8 +428,9 @@ extension Event {
             userId: userId,
             in: context
         ) {
-            return dayOOTD.calendarThumbnailImage ?? calendarThumbnailImage
+            let dayThumbs = EventTripDayWardrobe.thumbnails(for: dayOOTD)
+            if !dayThumbs.isEmpty { return dayThumbs }
         }
-        return calendarThumbnailImage
+        return EventTripDayWardrobe.thumbnails(for: self)
     }
 }

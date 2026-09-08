@@ -40,7 +40,28 @@ enum OutfitAutoGridMaterializer {
             items: uniqueItems,
             userId: userId,
             in: context,
-            canvasSize: canvasSize
+            canvasSize: canvasSize,
+            isDraft: false
+        )
+    }
+
+    /// Child-context (or scratch) draft outfit with the same auto-grid collage as closet create.
+    /// Does not search for duplicates and does not mark the outfit for sync.
+    @MainActor
+    static func draftAutoGridOutfit(
+        from items: [Item],
+        userId: String,
+        in context: NSManagedObjectContext,
+        canvasSize: CGFloat = UIScreen.main.bounds.width
+    ) -> Outfit? {
+        let uniqueItems = deduplicatedActiveItems(items)
+        guard !uniqueItems.isEmpty else { return nil }
+        return createAutoGridOutfit(
+            items: uniqueItems,
+            userId: userId,
+            in: context,
+            canvasSize: canvasSize,
+            isDraft: true
         )
     }
 
@@ -51,7 +72,8 @@ enum OutfitAutoGridMaterializer {
         items: [Item],
         userId: String,
         in context: NSManagedObjectContext,
-        canvasSize: CGFloat
+        canvasSize: CGFloat,
+        isDraft: Bool
     ) -> Outfit? {
         let slots = autoGridSlots(items: items, canvasSize: canvasSize)
         guard !slots.isEmpty else { return nil }
@@ -59,7 +81,7 @@ enum OutfitAutoGridMaterializer {
         let outfit = Outfit(context: context)
         outfit.id = UUID()
         outfit.userId = userId
-        outfit.isDraft = false
+        outfit.isDraft = isDraft
         outfit.isSoftDeleted = false
         outfit.timestamp = Date()
         setCreatedAndUpdatedAt(outfit)
