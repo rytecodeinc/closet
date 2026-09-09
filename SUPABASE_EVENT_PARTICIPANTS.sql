@@ -179,6 +179,7 @@ USING (public.is_accepted_event_participant(id));
 -- ---------------------------------------------------------------------------
 
 DROP POLICY IF EXISTS "Users can manage own event items" ON public.event_items;
+DROP POLICY IF EXISTS "Event owner manages event items" ON public.event_items;
 CREATE POLICY "Event owner manages event items"
 ON public.event_items FOR ALL
 USING (public.is_event_owner(event_id))
@@ -190,6 +191,7 @@ ON public.event_items FOR SELECT
 USING (public.is_accepted_event_participant(event_id));
 
 DROP POLICY IF EXISTS "Accepted participants manage own event items" ON public.event_items;
+DROP POLICY IF EXISTS "Accepted participants insert own event items" ON public.event_items;
 CREATE POLICY "Accepted participants insert own event items"
 ON public.event_items FOR INSERT
 WITH CHECK (
@@ -202,6 +204,7 @@ WITH CHECK (
     )
 );
 
+DROP POLICY IF EXISTS "Accepted participants delete own event items" ON public.event_items;
 CREATE POLICY "Accepted participants delete own event items"
 ON public.event_items FOR DELETE
 USING (
@@ -215,6 +218,7 @@ USING (
 );
 
 DROP POLICY IF EXISTS "Users can manage own event outfits" ON public.event_outfits;
+DROP POLICY IF EXISTS "Event owner manages event outfits" ON public.event_outfits;
 CREATE POLICY "Event owner manages event outfits"
 ON public.event_outfits FOR ALL
 USING (public.is_event_owner(event_id))
@@ -226,6 +230,7 @@ ON public.event_outfits FOR SELECT
 USING (public.is_accepted_event_participant(event_id));
 
 DROP POLICY IF EXISTS "Accepted participants manage own event outfits" ON public.event_outfits;
+DROP POLICY IF EXISTS "Accepted participants insert own event outfits" ON public.event_outfits;
 CREATE POLICY "Accepted participants insert own event outfits"
 ON public.event_outfits FOR INSERT
 WITH CHECK (
@@ -238,6 +243,7 @@ WITH CHECK (
     )
 );
 
+DROP POLICY IF EXISTS "Accepted participants delete own event outfits" ON public.event_outfits;
 CREATE POLICY "Accepted participants delete own event outfits"
 ON public.event_outfits FOR DELETE
 USING (
@@ -502,7 +508,7 @@ BEGIN
         VALUES (
             p_user_id,
             'event_invite',
-            v_label || ' invited you to an event',
+            v_label || ' invited you',
             nullif(trim(coalesce(v_event_name, '')), ''),
             jsonb_build_object(
                 'event_id', p_event_id::text,
