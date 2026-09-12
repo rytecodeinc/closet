@@ -191,8 +191,29 @@ struct OutfitRedressSuggestionContext: Equatable {
     let suggesterDisplayName: String?
     let suggesterAvatarUrl: String?
     let suggestedAt: Date?
+    let eventId: UUID?
+    let proposedDate: Date?
+    let targetKind: String?
+    let eventName: String?
+    let eventHasWearingWardrobe: Bool
 
     var isPending: Bool { status == "pending" }
+
+    var redressTargetKind: RedressTargetKind {
+        RedressTargetKind(rawValue: targetKind ?? "none") ?? .none
+    }
+
+    var eventContextLabel: String? {
+        switch redressTargetKind {
+        case .none:
+            return nil
+        case .ootd:
+            return "Outfit of the Day"
+        case .event:
+            let trimmed = eventName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? "Event" : trimmed
+        }
+    }
 
     var submitterCaption: String {
         let username = suggesterUsername?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
