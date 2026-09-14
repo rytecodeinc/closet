@@ -18,76 +18,128 @@ enum EventSelectedThumbnail: Identifiable {
         case .outfit(let outfit): return outfit.objectID
         }
     }
+
+    var hasWornImage: Bool {
+        switch self {
+        case .item(let item):
+            return ItemPhotoStorage.wornPhoto(for: item)?.data != nil
+        case .outfit(let outfit):
+            return outfit.wornImage != nil && !(outfit.wornImage?.isEmpty ?? true)
+        }
+    }
 }
 
 struct EventSelectedItemsDisplayArea: View {
     let thumbnails: [EventSelectedThumbnail]
     /// When true, mosaic fills its container edge-to-edge with no rounded inset.
     var fillsEdgeToEdge: Bool = false
+    /// When true, each cell prefers that item/outfit’s worn image (falls back to front/look).
+    var prefersWornImage: Bool = false
 
-    private let gap: CGFloat = 1
+    private let mosaicGap: CGFloat = 1
 
-    init(thumbnails: [EventSelectedThumbnail], fillsEdgeToEdge: Bool = false) {
+    init(
+        thumbnails: [EventSelectedThumbnail],
+        fillsEdgeToEdge: Bool = false,
+        prefersWornImage: Bool = false
+    ) {
         self.thumbnails = thumbnails
         self.fillsEdgeToEdge = fillsEdgeToEdge
+        self.prefersWornImage = prefersWornImage
     }
 
-    init(items: [Item], fillsEdgeToEdge: Bool = false) {
+    init(items: [Item], fillsEdgeToEdge: Bool = false, prefersWornImage: Bool = false) {
         self.thumbnails = items.map { .item($0) }
         self.fillsEdgeToEdge = fillsEdgeToEdge
+        self.prefersWornImage = prefersWornImage
     }
 
     var body: some View {
         Group {
-            switch thumbnails.count {
-            case 1:
-                eventCell(for: thumbnails[0])
-                    .aspectRatio(1, contentMode: fillsEdgeToEdge ? .fill : .fit)
-            case 2:
-                // Two equal squares sharing the row width (not a full-width square).
-                HStack(spacing: gap) {
-                    ForEach(thumbnails.prefix(2)) { thumbnail in
-                        eventCell(for: thumbnail)
-                            .aspectRatio(1, contentMode: .fit)
-                    }
-                }
-            case 3:
-                VStack(spacing: gap) {
-                    HStack(spacing: gap) {
-                        eventCell(for: thumbnails[0])
-                        eventCell(for: thumbnails[1])
-                    }
-                    eventCell(for: thumbnails[2])
-                }
-                .aspectRatio(1, contentMode: .fit)
-            case 4:
-                VStack(spacing: gap) {
-                    HStack(spacing: gap) {
-                        eventCell(for: thumbnails[0])
-                        eventCell(for: thumbnails[1])
-                    }
-                    HStack(spacing: gap) {
-                        eventCell(for: thumbnails[2])
-                        eventCell(for: thumbnails[3])
-                    }
-                }
-                .aspectRatio(1, contentMode: .fit)
-            default:
-                let columns = Array(
-                    repeating: GridItem(.flexible(), spacing: gap),
-                    count: 3
-                )
-                LazyVGrid(columns: columns, spacing: gap) {
-                    ForEach(thumbnails) { thumbnail in
-                        eventCell(for: thumbnail)
-                            .aspectRatio(1, contentMode: .fit)
+            if fillsEdgeToEdge {
+                // Hero / calendar grid: fit equal-square mosaic inside bounds.
+                fittingMosaic
+            } else {
+                // Event sheet / upcoming: same fitting rules, in a width-driven square host.
+                listFittingMosaic
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: fillsEdgeToEdge ? .infinity : nil, alignment: .leading)
+        .clipped()
+        .modifier(EventSelectedItemsClipModifier(fillsEdgeToEdge: fillsEdgeToEdge))
+    }
+
+    /// Lays out every thumbnail in equal squares that always fit inside the available bounds.
+    /// Shared by calendar grid cells and event sheet / upcoming mosaics.
+    private var fittingMosaic: some View {
+        GeometryReader { geo in
+            let layout = Self.gridLayout(for: thumbnails.count)
+            let cell = Self.cellSide(
+                in: geo.size,
+                columns: layout.columns,
+                rows: layout.rows,
+                gap: mosaicGap
+            )
+            let gridWidth = cell * CGFloat(layout.columns) + mosaicGap * CGFloat(max(layout.columns - 1, 0))
+            let gridHeight = cell * CGFloat(layout.rows) + mosaicGap * CGFloat(max(layout.rows - 1, 0))
+
+            VStack(spacing: mosaicGap) {
+                ForEach(0..<layout.rows, id: \.self) { row in
+                    HStack(spacing: mosaicGap) {
+                        ForEach(0..<layout.columns, id: \.self) { column in
+                            let index = row * layout.columns + column
+                            if index < thumbnails.count {
+                                eventCell(for: thumbnails[index])
+                                    .frame(width: cell, height: cell)
+                            } else {
+                                Color(.systemBackground)
+                                    .frame(width: cell, height: cell)
+                            }
+                        }
                     }
                 }
             }
+            .frame(width: gridWidth, height: gridHeight)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
-        .modifier(EventSelectedItemsClipModifier(fillsEdgeToEdge: fillsEdgeToEdge))
+    }
+
+    /// Square host for list rows so LazyVStack/List get a real width; mosaic uses `fittingMosaic`.
+    private var listFittingMosaic: some View {
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay {
+                fittingMosaic
+            }
+    }
+
+    /// Compact near-square grids so N thumbnails fill the display without scrolling/overflow.
+    private static func gridLayout(for count: Int) -> (columns: Int, rows: Int) {
+        guard count > 0 else { return (1, 1) }
+        switch count {
+        case 1: return (1, 1)
+        case 2: return (2, 1)
+        case 3, 4: return (2, 2)
+        default:
+            let columns = max(2, Int(ceil(sqrt(Double(count)))))
+            let rows = Int(ceil(Double(count) / Double(columns)))
+            return (columns, rows)
+        }
+    }
+
+    private static func cellSide(
+        in size: CGSize,
+        columns: Int,
+        rows: Int,
+        gap: CGFloat
+    ) -> CGFloat {
+        guard columns > 0, rows > 0, size.width > 0, size.height > 0 else { return 0 }
+        let widthGaps = gap * CGFloat(max(columns - 1, 0))
+        let heightGaps = gap * CGFloat(max(rows - 1, 0))
+        let byWidth = (size.width - widthGaps) / CGFloat(columns)
+        let byHeight = (size.height - heightGaps) / CGFloat(rows)
+        return max(0, floor(min(byWidth, byHeight)))
     }
 
     @ViewBuilder
@@ -95,9 +147,17 @@ struct EventSelectedItemsDisplayArea: View {
         Group {
             switch thumbnail {
             case .item(let item):
-                EventItemThumbnailView(item: item, clipsRounded: !fillsEdgeToEdge)
+                EventItemThumbnailView(
+                    item: item,
+                    clipsRounded: !fillsEdgeToEdge,
+                    prefersWornImage: prefersWornImage
+                )
             case .outfit(let outfit):
-                EventOutfitThumbnailView(outfit: outfit, clipsRounded: !fillsEdgeToEdge)
+                EventOutfitThumbnailView(
+                    outfit: outfit,
+                    clipsRounded: !fillsEdgeToEdge,
+                    prefersWornImage: prefersWornImage
+                )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -120,18 +180,21 @@ private struct EventSelectedItemsClipModifier: ViewModifier {
 struct EventItemThumbnailView: View {
     let item: Item
     var clipsRounded: Bool = true
+    var prefersWornImage: Bool = false
+
+    private var displayImage: UIImage? {
+        if prefersWornImage,
+           let data = ItemPhotoStorage.wornPhoto(for: item)?.data,
+           let worn = UIImage(data: data) {
+            return worn
+        }
+        return item.calendarPreviewImage
+    }
 
     var body: some View {
         ZStack {
             Color(.systemBackground)
-            if let primaryPhoto = (item.photos as? Set<Photo>)?.first(where: { $0.isPrimary }),
-               let data = primaryPhoto.data,
-               let uiImage = UIImage(data: data) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .aspectRatio(1, contentMode: .fill)
-            } else if let imageData = item.image,
-                      let uiImage = UIImage(data: imageData) {
+            if let uiImage = displayImage {
                 Image(uiImage: uiImage)
                     .resizable()
                     .aspectRatio(1, contentMode: .fill)
@@ -153,13 +216,25 @@ struct EventItemThumbnailView: View {
 struct EventOutfitThumbnailView: View {
     let outfit: Outfit
     var clipsRounded: Bool = true
+    var prefersWornImage: Bool = false
+
+    private var displayImage: UIImage? {
+        if prefersWornImage,
+           let data = outfit.wornImage,
+           let worn = UIImage(data: data) {
+            return worn
+        }
+        if let imageData = outfit.image, let uiImage = UIImage(data: imageData) {
+            return uiImage
+        }
+        return nil
+    }
 
     var body: some View {
         ZStack {
             // Opaque base so transparent collage pixels don’t show List/grouped gray behind.
             Color(.systemBackground)
-            if let imageData = outfit.image,
-               let uiImage = UIImage(data: imageData) {
+            if let uiImage = displayImage {
                 Image(uiImage: uiImage)
                     .resizable()
                     .aspectRatio(1, contentMode: .fill)
@@ -258,5 +333,41 @@ struct EventItemsSelectionSection: View {
             }
         }
         .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Wearing worn add (Event Add / OOTD Add)
+
+extension Outfit {
+    var hasWornImageData: Bool {
+        guard let wornImage, !wornImage.isEmpty else { return false }
+        return true
+    }
+}
+
+/// Empty worn hero for wearing flows — same CTA as `OutfitDetailView` worn placeholder.
+struct EventWearingWornAddPlaceholder: View {
+    var message: String = "Tap to add a photo of you wearing this outfit"
+    let onTap: () -> Void
+
+    var body: some View {
+        Rectangle()
+            .fill(Color(.secondarySystemBackground))
+            .overlay {
+                VStack(spacing: 10) {
+                    Image(systemName: "person.crop.square.badge.camera")
+                        .foregroundStyle(.secondary)
+                        .font(.system(size: 40))
+                    Text(message)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTap)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("Add worn photo")
     }
 }

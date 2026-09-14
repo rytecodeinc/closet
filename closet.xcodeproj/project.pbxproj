@@ -20,6 +20,7 @@
 		6C88E2332F3ADF0A00A8D6E2 /* Auth in Frameworks */ = {isa = PBXBuildFile; productRef = 6C88E2322F3ADF0A00A8D6E2 /* Auth */; };
 		6C88E2352F3ADF0A00A8D6E2 /* PostgREST in Frameworks */ = {isa = PBXBuildFile; productRef = 6C88E2342F3ADF0A00A8D6E2 /* PostgREST */; };
 		6C88E23F2F3AE90C00A8D6E2 /* Supabase in Frameworks */ = {isa = PBXBuildFile; productRef = 6C88E23E2F3AE90C00A8D6E2 /* Supabase */; };
+		6CEMBED012E98C1D800849F4C /* AppShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 6C0D2AE42E98C1D800849F4C /* AppShareExtension.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -37,7 +38,28 @@
 			remoteGlobalIDString = 6CD1D4742DAAF40C00913D5D;
 			remoteInfo = closet;
 		};
+		6CEMBED032E98C1D800849F4C /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 6CD1D46D2DAAF40C00913D5D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 6C0D2AE32E98C1D800849F4C;
+			remoteInfo = AppShareExtension;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		6CEMBED022E98C1D800849F4C /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				6CEMBED012E98C1D800849F4C /* AppShareExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		6C0D2AE42E98C1D800849F4C /* AppShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AppShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -248,10 +270,12 @@
 				6CD1D4712DAAF40C00913D5D /* Sources */,
 				6CD1D4722DAAF40C00913D5D /* Frameworks */,
 				6CD1D4732DAAF40C00913D5D /* Resources */,
+				6CEMBED022E98C1D800849F4C /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				6CEMBED042E98C1D800849F4C /* PBXTargetDependency */,
 				6C88E23D2F3AE48700A8D6E2 /* PBXTargetDependency */,
 				6CF573312F1499A200C2E4AC /* PBXTargetDependency */,
 			);
@@ -463,6 +487,11 @@
 			target = 6CD1D4742DAAF40C00913D5D /* closet */;
 			targetProxy = 6CD1D4962DAAF40E00913D5D /* PBXContainerItemProxy */;
 		};
+		6CEMBED042E98C1D800849F4C /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 6C0D2AE32E98C1D800849F4C /* AppShareExtension */;
+			targetProxy = 6CEMBED032E98C1D800849F4C /* PBXContainerItemProxy */;
+		};
 		6CF573312F1499A200C2E4AC /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			productRef = 6CF573302F1499A200C2E4AC /* SwiftSoup */;
@@ -478,7 +507,7 @@
 				DEVELOPMENT_TEAM = 98S75SX3J9;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = AppShareExtension/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Closet;
+				INFOPLIST_KEY_CFBundleDisplayName = Redress;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.6;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -505,7 +534,7 @@
 				DEVELOPMENT_TEAM = 98S75SX3J9;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = AppShareExtension/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Closet;
+				INFOPLIST_KEY_CFBundleDisplayName = Redress;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.6;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -947,7 +976,7 @@
 				DEVELOPMENT_TEAM = 98S75SX3J9;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = AppShareExtension/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Closet;
+				INFOPLIST_KEY_CFBundleDisplayName = Redress;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.6;
 				LD_RUNPATH_SEARCH_PATHS = (

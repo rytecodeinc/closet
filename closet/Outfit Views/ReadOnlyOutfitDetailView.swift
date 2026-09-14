@@ -46,6 +46,7 @@ struct ReadOnlyOutfitDetailView: View {
     @State private var showShareSheet = false
     @State private var isPreparingShare = false
     @State private var shareItems: [Any] = []
+    @State private var showShareFriendsSheet = false
 
     private var screenWidth: CGFloat { UIScreen.main.bounds.width }
 
@@ -150,6 +151,13 @@ struct ReadOnlyOutfitDetailView: View {
                 shareItems = []
             }
         }
+        .sheet(isPresented: Binding(
+            get: { appCapabilities.enablesFriendsAndSharing && isViewingOwnContent && showShareFriendsSheet },
+            set: { showShareFriendsSheet = $0 }
+        )) {
+            ShareOutfitFriendsSheet(targetId: outfitSummary.id)
+                .environmentObject(supabaseService)
+        }
         .task(id: outfitSummary.id) {
             syncOwnFavoriteFromLocalOutfit()
             await loadDetail()
@@ -219,6 +227,7 @@ struct ReadOnlyOutfitDetailView: View {
                         segmentSelection: Binding(
                             get: { heroCarouselPage == 0 ? .tshirt : .worn },
                             set: { segment in
+                                guard segment != .worn || wornURL != nil else { return }
                                 withAnimation {
                                     heroCarouselPage = segment == .tshirt ? 0 : 1
                                 }
@@ -231,13 +240,14 @@ struct ReadOnlyOutfitDetailView: View {
                         showsLikeButton: true,
                         isLikeInteractive: canToggleLike,
                         showsRedressButton: false,
-                        // Deferred: share → social messaging (see `.cursor/rules/readonly-detail-share-messaging-deferred.mdc`).
-                        showsShareButton: false,
+                        // Own profile: friends share sheet. Other users: deferred messaging.
+                        showsShareButton: isViewingOwnContent && appCapabilities.enablesFriendsAndSharing,
                         showsMoveToClosetButton: false,
-                        showsWornSegment: wornURL != nil,
+                        showsWornSegment: true,
+                        disabledSegments: wornURL != nil ? [] : [.worn],
                         onLike: { toggleLike() },
                         onRedress: {},
-                        onShare: {},
+                        onShare: { showShareFriendsSheet = true },
                         onMoveToCloset: {}
                     )
                 }

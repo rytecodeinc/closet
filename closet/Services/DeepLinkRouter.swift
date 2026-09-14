@@ -15,6 +15,9 @@ class DeepLinkRouter: ObservableObject {
     
     @Published var navigationIntent: NavigationIntent?
 
+    /// After Closet/Wishlist choice — the matching tab should push `ItemGridFilterRoute.addItemFromShare`.
+    @Published var pendingShareAddTab: ShareAddTab?
+
     /// Set when the user taps an APNs notification; ContentView switches to Profile and ProfileView presents the list.
     @Published var shouldOpenNotifications = false
 
@@ -22,6 +25,11 @@ class DeepLinkRouter: ObservableObject {
     @Published private(set) var pendingEventInviteId: UUID?
     
     private init() {}
+
+    enum ShareAddTab: String, Equatable {
+        case closet
+        case wishlist
+    }
 
     func openNotificationsFromPush(eventInviteId: UUID? = nil) {
         DispatchQueue.main.async { [weak self] in
@@ -39,6 +47,16 @@ class DeepLinkRouter: ObservableObject {
         let id = pendingEventInviteId
         pendingEventInviteId = nil
         return id
+    }
+
+    func requestShareAdd(on tab: ShareAddTab) {
+        pendingShareAddTab = tab
+    }
+
+    func consumePendingShareAddTab() -> ShareAddTab? {
+        let tab = pendingShareAddTab
+        pendingShareAddTab = nil
+        return tab
     }
     
     /// Processes incoming deep link URL and stores navigation intent
@@ -111,7 +129,7 @@ class DeepLinkRouter: ObservableObject {
         if let imageData = pasteboard.data(forPasteboardType: "public.jpeg"),
            let image = UIImage(data: imageData) {
             // Store navigation intent
-            navigationIntent = .addItem(image: image, url: nil)
+            navigationIntent = .addItem(image: image, url: nil, title: nil)
             print("✅ DeepLinkRouter: Set navigation intent with image from pasteboard")
             return
         } else {
@@ -133,7 +151,7 @@ class DeepLinkRouter: ObservableObject {
            let image = UIImage(data: imageData) {
             // Clean up
             try? FileManager.default.removeItem(at: imageURL)
-            navigationIntent = .addItem(image: image, url: nil)
+            navigationIntent = .addItem(image: image, url: nil, title: nil)
             print("✅ DeepLinkRouter: Set navigation intent with image from path")
         } else {
             print("⚠️ DeepLinkRouter: Could not load image from path")
@@ -146,7 +164,7 @@ class DeepLinkRouter: ObservableObject {
         
         if let imageData = try? Data(contentsOf: imageURL),
            let image = UIImage(data: imageData) {
-            navigationIntent = .addItem(image: image, url: nil)
+            navigationIntent = .addItem(image: image, url: nil, title: nil)
             print("✅ DeepLinkRouter: Set navigation intent with image from URL")
         } else {
             print("⚠️ DeepLinkRouter: Could not load image from URL")
@@ -156,50 +174,76 @@ class DeepLinkRouter: ObservableObject {
     
     private func handleURLIntent(url: URL) {
         print("🔗 DeepLinkRouter: Handling URL intent: \(url)")
-        navigationIntent = .addItem(image: nil, url: url)
+        navigationIntent = .addItem(image: nil, url: url, title: nil)
         print("✅ DeepLinkRouter: Set navigation intent with URL")
+    }
+
+    /// Merges Link Presentation title/image from the share chooser into the current intent.
+    func applySharePreview(title: String?, image: UIImage?) {
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+        switch navigationIntent {
+        case .addItem(_, let url, let existingTitle):
+            navigationIntent = .addItem(
+                image: image ?? navigationIntent?.image,
+                url: url,
+                title: resolvedTitle ?? existingTitle
+            )
+            print("✅ DeepLinkRouter: Applied share preview (title=\(resolvedTitle != nil), image=\(image != nil))")
+        case .none:
+            guard image != nil || resolvedTitle != nil else { return }
+            navigationIntent = .addItem(image: image, url: nil, title: resolvedTitle)
+        }
     }
     
     /// Clears the current navigation intent
     func clearIntent() {
         navigationIntent = nil
+        pendingShareAddTab = nil
     }
 }
 
 // MARK: - Navigation Intent
 
 enum NavigationIntent: Equatable {
-    case addItem(image: UIImage?, url: URL?)
+    case addItem(image: UIImage?, url: URL?, title: String?)
     
     // Custom Equatable implementation since UIImage isn't Equatable
-    // We compare by URL and image presence, not actual image data
+    // We compare by URL, title, and image presence, not actual image data
     static func == (lhs: NavigationIntent, rhs: NavigationIntent) -> Bool {
         switch (lhs, rhs) {
-        case (.addItem(let lhsImage, let lhsURL), .addItem(let rhsImage, let rhsURL)):
-            // Compare URLs and image presence (not actual image data)
-            return lhsURL == rhsURL && (lhsImage != nil) == (rhsImage != nil)
+        case (.addItem(let lhsImage, let lhsURL, let lhsTitle), .addItem(let rhsImage, let rhsURL, let rhsTitle)):
+            return lhsURL == rhsURL
+                && lhsTitle == rhsTitle
+                && (lhsImage != nil) == (rhsImage != nil)
         }
     }
     
     var hasImage: Bool {
         switch self {
-        case .addItem(let image, _):
+        case .addItem(let image, _, _):
             return image != nil
         }
     }
     
     var url: URL? {
         switch self {
-        case .addItem(_, let url):
+        case .addItem(_, let url, _):
             return url
         }
     }
     
     var image: UIImage? {
         switch self {
-        case .addItem(let image, _):
+        case .addItem(let image, _, _):
             return image
         }
     }
-}
 
+    var title: String? {
+        switch self {
+        case .addItem(_, _, let title):
+            return title
+        }
+    }
+}

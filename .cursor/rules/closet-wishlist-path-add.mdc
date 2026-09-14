@@ -20,6 +20,7 @@ Closet and Wishlist own `NavigationStack(path: $navigationPath)`. Register **one
 | Filter (outfits) | `.outfitFilter` |
 | + → ItemAddView | `.addItem` |
 | Queued multi-add → ItemAddView | `.addItemQueued` |
+| Share / deep link → ItemAddView | `.addItemFromShare` |
 | Outfits + → OutfitAddView | `.addOutfit(sessionID:)` |
 | Grid / pair → ItemDetailView | `.itemDetail(uri:)` |
 | Grid / item outfits → OutfitDetailView | `.outfitDetail(uri:)` |

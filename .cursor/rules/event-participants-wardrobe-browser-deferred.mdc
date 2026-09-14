@@ -1,22 +1,40 @@
 ---
-description: Deferred — Participants wardrobe browser on Event Detail (post-accept)
-globs: closet/Outfit Views/Calendar Views/EventDetailView.swift,closet/Outfit Views/Calendar Views/EventInviteeView.swift
+description: Deferred — Event group wardrobe overview (control shipped; per-guest looks + RPC pending)
+globs: closet/Outfit Views/Calendar Views/EventDetailView.swift,closet/Outfit Views/Calendar Views/EventAddView.swift,closet/Outfit Views/Calendar Views/EventInviteeView.swift,closet/Outfit Views/Calendar Views/EventGroupWardrobeOverview.swift,closet/Services/SyncEngine+Events.swift
 alwaysApply: false
 ---
 
-# Deferred: Participants wardrobe browser
+# Deferred: event group wardrobe overview
 
-**Status:** Deferred. Pending invite preview shows **host** wardrobe thumbs only (`get_event_invite_wardrobe`).
+**Status:** Partial. **Profile-icon switcher** + browse-only overview grid UI shipped on Event Detail / Event Add (2026-09-12). Co-guest looks and per-participant wearing model still pending.
 
-## Spec (locked)
+Related: `event-wardrobe-options-deferred.mdc`, `calendar-event-privacy-redress-deferred.mdc`.
 
-- Own wardrobe: existing grid / single-square (guest edit after Accept).
-- Separate **Participants** control: browse other participants’ event looks (**read-only**).
-- Cap 4 people; multi-day same as host.
-- Empty own wardrobe: Event Add–style placeholder.
+## Locked product
 
-## When building
+- **Who:** Host + **accepted** guests only; switcher **hidden** when accepted count &lt; 2; display **cap 4** (host first, then invite order).
+- **Control:** WARDROBE title trailing **profile icon** → menu **Group overview** / **My wardrobe**.
+- **Cell content:** Wearing if set → else Deciding collage (up to 4 options in grid) → else empty. Multi-day/trip overview **deferred**.
+- **Privacy (v1):** Only invited/accepted participants; private closet items on wearing/options still visible to co-guests; leave/uninvite revokes access.
+- **Interaction:** Browse-only for co-guests (no tap-through, Redress, or host-edit of others). **Own deciding options** in overview share local reaction chrome with Deciding (cloud reactions still deferred with options sync).
+- **Mode switch:** Does not preserve own wearing/deciding scroll.
 
-- Add Participants toggle next to grid/square on host + accepted-guest Event Detail.
-- RPC may need per-owner wardrobe entries (not only host).
-- Do not change pending `EventInviteeView` editability (Accept = Going only).
+## Shipped UI
+
+- `EventWardrobeSectionTitleRow`, `EventGroupWardrobeOverviewGrid`, `EventGroupWardrobeParticipants` in `EventGroupWardrobeOverview.swift`.
+- Own tile uses local wearing / deciding options; **other guests show empty** until RPC.
+- Own deciding collage in overview: same local reaction control as Deciding (shared `localOptionReactions`).
+- Grid / tshirt–worn engagement row under overview (Deciding-parity).
+- **TEMP:** profile-icon switcher is **ungated** (always shown) for UX testing — restore cloud + accepted-guest gates before ship (`showsGroupWardrobeSwitcher` / `canShowSwitcher`).
+
+## Still needed
+
+1. **Per-participant wearing** model (`user_id` on event wearing joins, or unify under options) + sync.
+2. **RPC** returning accepted participants’ wearing/deciding thumbs for overview (not host-only `get_event_invite_wardrobe`).
+3. Wire co-guest tiles to that RPC; revoke on leave/uninvite; guest reactions on others’ options.
+4. Optional later: tap-through detail, Redress; Event Invitee parity; multi-day.
+
+## When building data layer
+
+- Do not treat guest local `Event.userId` rewrite as source of truth for group overview.
+- Keep pending `EventInviteeView` non-editable for wardrobe (Accept = Going only).

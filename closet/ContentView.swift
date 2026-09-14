@@ -37,7 +37,8 @@ struct ContentView: View {
     ) private var allClosets: FetchedResults<Wardrobe>
     
     @State private var hasAppeared = false
-    @State private var showDeepLinkItemAdd = false
+    @State private var showDeepLinkWardrobeChoice = false
+    @State private var deepLinkShareDestinationChosen = false
     @State private var showCategoryOnboarding = false
     @State private var pendingOnboardingCategoryNames: Set<String> = Set(ReferenceDataBootstrap.masterCategoryNames)
     @State private var categoryOnboardingError: String?
@@ -111,7 +112,8 @@ struct ContentView: View {
             selectedTab = .closet
             deepLinkRouter.clearIntent()
             deepLinkRouter.consumeOpenNotifications()
-            showDeepLinkItemAdd = false
+            showDeepLinkWardrobeChoice = false
+            deepLinkShareDestinationChosen = false
         }
         .onChange(of: deepLinkRouter.shouldOpenNotifications) { _, open in
             guard open else { return }
@@ -237,27 +239,41 @@ struct ContentView: View {
                     }
                 }
         }
-        .fullScreenCover(isPresented: $showDeepLinkItemAdd) {
-            if let intent = deepLinkRouter.navigationIntent, case .addItem(let image, let url) = intent {
-                ItemAddView(
-                    parentContext: viewContext,
-                    selectedWardrobe: closets.first,
-                    initialURL: url,
-                    initialImage: image,
-                    sessionAccountId: authSession.userId?.uuidString
-                )
-                .environmentObject(bulkItemImportCoordinator)
-                .onDisappear {
-                    deepLinkRouter.clearIntent()
-                    showDeepLinkItemAdd = false
-                }
+        .sheet(isPresented: $showDeepLinkWardrobeChoice, onDismiss: {
+            // Swipe-dismiss without choosing — keep intent if user already tapped Closet/Wishlist.
+            if !deepLinkShareDestinationChosen {
+                deepLinkRouter.clearIntent()
             }
+            deepLinkShareDestinationChosen = false
+        }) {
+            ShareAddDestinationSheet(
+                image: deepLinkRouter.navigationIntent?.image,
+                url: deepLinkRouter.navigationIntent?.url,
+                onAddToCloset: { preview in
+                    // Mark chosen first so applying preview (intent change) cannot re-present this sheet.
+                    deepLinkShareDestinationChosen = true
+                    deepLinkRouter.applySharePreview(title: preview.title, image: preview.image)
+                    showDeepLinkWardrobeChoice = false
+                    beginDeepLinkItemAdd(tab: .closet)
+                },
+                onAddToWishlist: { preview in
+                    deepLinkShareDestinationChosen = true
+                    deepLinkRouter.applySharePreview(title: preview.title, image: preview.image)
+                    showDeepLinkWardrobeChoice = false
+                    beginDeepLinkItemAdd(tab: .wishlist)
+                },
+                onCancel: {
+                    deepLinkShareDestinationChosen = false
+                    showDeepLinkWardrobeChoice = false
+                    deepLinkRouter.clearIntent()
+                }
+            )
         }
         .onChange(of: deepLinkRouter.navigationIntent) { intent in
-            // Respond to navigation intent changes — present ItemAddView for add-item deep links
-            if let intent = intent, hasAppeared, case .addItem = intent {
-                print("📱 ContentView: Navigation intent changed, presenting ItemAddView")
-                navigateToItemAdd(intent: intent)
+            // Respond to navigation intent changes — choose Closet vs Wishlist, then push ItemAddView.
+            if let intent = intent, hasAppeared, case .addItem = intent, !deepLinkShareDestinationChosen {
+                print("📱 ContentView: Navigation intent changed, presenting wardrobe choice")
+                presentDeepLinkWardrobeChoice(for: intent)
             }
         }
     }
@@ -269,7 +285,7 @@ struct ContentView: View {
             // Small delay to ensure view hierarchy is ready
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 300_000_000) // 0.3 seconds
-                navigateToItemAdd(intent: intent)
+                presentDeepLinkWardrobeChoice(for: intent)
             }
         }
     }
@@ -298,12 +314,24 @@ struct ContentView: View {
         showHowToOnboarding = true
     }
 
-    /// Presents ItemAddView for add-item deep links (via fullScreenCover)
-    private func navigateToItemAdd(intent: NavigationIntent) {
+    /// Asks Closet vs Wishlist before pushing ItemAddView on that tab’s stack.
+    private func presentDeepLinkWardrobeChoice(for intent: NavigationIntent) {
         guard case .addItem = intent else { return }
-        
-        print("📱 ContentView: Presenting ItemAddView for deep link")
-        showDeepLinkItemAdd = true
+        guard !deepLinkShareDestinationChosen else { return }
+        guard deepLinkRouter.pendingShareAddTab == nil, !showDeepLinkWardrobeChoice else { return }
+        print("📱 ContentView: Presenting Closet / Wishlist choice for deep link")
+        showDeepLinkWardrobeChoice = true
+    }
+
+    private func beginDeepLinkItemAdd(tab: DeepLinkRouter.ShareAddTab) {
+        selectedTab = (tab == .wishlist) ? .wishlist : .closet
+        print("📱 ContentView: Requesting share ItemAdd push → \(tab.rawValue)")
+        // Let the tab become active before the stack push.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard deepLinkRouter.navigationIntent != nil else { return }
+            deepLinkRouter.requestShareAdd(on: tab)
+        }
     }
 }
 

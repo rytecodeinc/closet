@@ -94,6 +94,14 @@ struct ItemWearDetailsSheet: View {
                 SelectionHeader(title: "Wear Details")
                 List {
                     Section {
+                        if let event = lastWornEvent,
+                           let date = eventEffectiveEndDate(event) {
+                            lastWornRow(
+                                date: date,
+                                eventName: trimmedEventName(event),
+                                location: wornEventHistoryLocationCaption(for: event)
+                            )
+                        }
                         statsRow(label: "Total Wears", value: wearCountValue(wornEvents.count))
                         statsRow(label: "Last 30 Days", value: wearCountValue(wearsLast30Days))
                         if showsThisYearWears {
@@ -115,16 +123,6 @@ struct ItemWearDetailsSheet: View {
 
                         if let averageDaysBetweenWearsText {
                             statsRow(label: "Average Days Between Wears", value: averageDaysBetweenWearsText)
-                        }
-
-                        if let event = lastWornEvent,
-                           let date = eventEffectiveEndDate(event) {
-                            datedWearRow(
-                                label: "Last Worn",
-                                date: date,
-                                eventName: trimmedEventName(event),
-                                location: wornEventHistoryLocationCaption(for: event)
-                            )
                         }
                     }
                 }
@@ -157,7 +155,37 @@ struct ItemWearDetailsSheet: View {
         }
     }
 
-    private func datedWearRow(label: String, date: Date, eventName: String?, location: String?) -> some View {
+    private func lastWornRow(date: Date, eventName: String?, location: String?) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text("Last Worn")
+                .foregroundStyle(.primary)
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 2) {
+                if let eventName {
+                    Text(eventName)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+                Text(date, style: .date)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                if let location {
+                    Text(location)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+        }
+    }
+
+    private func datedWearRow(
+        label: String,
+        date: Date,
+        eventName: String?,
+        location: String?
+    ) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text(label)
                 .foregroundStyle(.primary)

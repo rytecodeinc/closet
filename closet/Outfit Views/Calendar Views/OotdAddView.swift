@@ -23,17 +23,19 @@ struct OotdAddView: View {
     @State private var visibility: WardrobeVisibility = .private
     @State private var isWhenExpanded = true
     @State private var isWhoExpanded = true
-    @State private var isWardrobeExpanded = true
     @State private var draftEvent: Event?
     @State private var refreshToken = UUID()
     @State private var heroSegment: SocialEngagementToolbarSegment = .tshirt
     @State private var showDiscardAlert = false
-    @State private var showSaveAsOutfitAlert = false
     @State private var didCaptureBaseline = false
     @State private var baselineDate: Date = Date()
     @State private var baselineVisibility: WardrobeVisibility = .private
     @State private var baselineItems: [Item] = []
     @State private var baselineOutfits: [Outfit] = []
+    @State private var showWornAddOptionsDialog = false
+    @State private var showWornImagePicker = false
+    @State private var wornImagePickerSource: UIImagePickerController.SourceType = .photoLibrary
+    @State private var wornPickerUIImage: UIImage? = nil
 
     init(
         eventToEdit: Event? = nil,
@@ -96,16 +98,20 @@ struct OotdAddView: View {
     var body: some View {
         List {
             Section {
-                if isWardrobeExpanded {
-                    outfitHeroRow
-                        .listRowInsets(EdgeInsets())
-                        .listRowSeparator(.hidden)
-                    heroEngagementRow
-                        .listRowInsets(EdgeInsets())
-                        .listRowSeparator(.hidden)
-                }
-            } header: {
-                sectionHeader("WARDROBE", isExpanded: $isWardrobeExpanded)
+                EventWardrobeSectionTitleRow(
+                    showsGroupSwitcher: false,
+                    viewMode: .constant(.own)
+                )
+                .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 4, trailing: 16))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color(.systemBackground))
+
+                outfitHeroRow
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                heroEngagementRow
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
             }
             .listSectionSpacing(0)
 
@@ -122,14 +128,7 @@ struct OotdAddView: View {
 
             Section {
                 if isWhenExpanded {
-                    DatePicker(
-                        "Date",
-                        selection: $selectedDate,
-                        displayedComponents: [.date]
-                    )
-                    .datePickerStyle(.compact)
-                    .listRowInsets(attributeRowInsets)
-                    .listRowSeparator(.hidden)
+                    dateRow
                 }
             } header: {
                 sectionHeader("WHEN", isExpanded: $isWhenExpanded)
@@ -174,15 +173,36 @@ struct OotdAddView: View {
                     : "You have unsaved changes. Going back will discard them."
             )
         }
-        .alert("Save Wardrobe", isPresented: $showSaveAsOutfitAlert) {
-            Button("Save as Items") {
-                commitSave(saveMultipleAsOutfit: false)
+        .confirmationDialog(
+            "Add Worn Photo",
+            isPresented: $showWornAddOptionsDialog,
+            titleVisibility: .visible
+        ) {
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                Button("Take Photo") {
+                    wornImagePickerSource = .camera
+                    showWornImagePicker = true
+                }
             }
-            Button("Save as Outfit") {
-                commitSave(saveMultipleAsOutfit: true)
+            Button("Choose from Library") {
+                wornImagePickerSource = .photoLibrary
+                showWornImagePicker = true
             }
-        } message: {
-            Text("You selected multiple items. Save them as individual items on this outfit of the day, or combine them into an outfit in your closet.")
+            Button("Cancel", role: .cancel) {}
+        }
+        .sheet(isPresented: $showWornImagePicker) {
+            ImagePicker(
+                image: $wornPickerUIImage,
+                sourceType: $wornImagePickerSource,
+                allowsEditing: true,
+                completionHandler: { image in
+                    if let image {
+                        saveWornImageToWearingOutfit(image)
+                    }
+                    showWornImagePicker = false
+                    wornPickerUIImage = nil
+                }
+            )
         }
         .onAppear {
             guard !didCaptureBaseline else { return }
@@ -203,101 +223,194 @@ struct OotdAddView: View {
     // MARK: - Rows
 
     private var outfitHeroRow: some View {
-        Button(action: openItemsSelection) {
-            Color(.systemBackground)
+        Group {
+            if hasSelection, heroSegment == .worn, !wearingHasWornImage, outfitNeedingWornImage != nil {
+                EventWearingWornAddPlaceholder {
+                    showWornAddOptionsDialog = true
+                }
                 .aspectRatio(1, contentMode: .fit)
-                .overlay { heroOverlayContent }
-                .clipped()
+            } else {
+                Button(action: openItemsSelection) {
+                    Color(.systemBackground)
+                        .aspectRatio(1, contentMode: .fit)
+                        .overlay { heroOverlayContent }
+                        .clipped()
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(hasSelection ? "Edit outfit of the day" : "Add outfit of the day")
+        .accessibilityLabel(
+            hasSelection && heroSegment == .worn && !wearingHasWornImage && outfitNeedingWornImage != nil
+                ? "Add worn photo"
+                : (hasSelection ? "Edit outfit of the day" : "Add outfit of the day")
+        )
     }
 
     @ViewBuilder
     private var heroOverlayContent: some View {
-        switch heroSegment {
-        case .tshirt:
-            if hasSelection {
-                EventSelectedItemsDisplayArea(
-                    thumbnails: selectedOutfits.map { .outfit($0) }
-                        + selectedItems.map { .item($0) },
-                    fillsEdgeToEdge: true
-                )
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "plus")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                    Text("Tap to add items or outfits")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(.horizontal)
+        if hasSelection {
+            EventSelectedItemsDisplayArea(
+                thumbnails: wearingThumbnails,
+                fillsEdgeToEdge: true,
+                prefersWornImage: heroSegment == .worn
+            )
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: "plus")
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
+                Text("Tap to add items or outfits")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
-        case .worn:
-            if let wornImage = firstWornHeroImage {
-                Image(uiImage: wornImage)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "person.crop.square.badge.camera")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                    Text("No worn photo")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            .padding(.horizontal)
         }
     }
 
     private var heroEngagementRow: some View {
         SocialEngagementActionsRow(
-            segmentSelection: $heroSegment,
+            segmentSelection: Binding(
+                get: { heroSegment },
+                set: { segment in
+                    guard segment != .worn || wearingHasWornImage || canAddWornToSelectedOutfit else { return }
+                    heroSegment = segment
+                }
+            ),
             showsLikeButton: false,
             showsCalendarButton: false,
             showsShareButton: false,
             showsWornSegment: true,
-            disabledSegments: hasSelection ? [] : [.worn]
+            disabledSegments: heroDisabledSegments
         )
         .onChange(of: hasSelection) { _, hasItemsOrOutfits in
             if !hasItemsOrOutfits, heroSegment == .worn {
                 heroSegment = .tshirt
             }
         }
-    }
-
-    private var firstWornHeroImage: UIImage? {
-        for outfit in selectedOutfits {
-            if let data = outfit.wornImage, let image = UIImage(data: data) {
-                return image
+        .onChange(of: wearingHasWornImage) { _, hasWorn in
+            if !hasWorn, heroSegment == .worn, !canAddWornToSelectedOutfit {
+                heroSegment = .tshirt
             }
         }
-        return nil
     }
 
-    private var privacyRow: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: visibility.iconName)
-                .foregroundColor(.gray)
-                .frame(width: 22)
-            Picker("Privacy", selection: $visibility) {
-                ForEach(WardrobeVisibility.allCases) { value in
-                    Text(value.menuLabel).tag(value)
-                }
+    /// Same wearing rule as Event Add: worn when selection has worn, or an outfit can receive one.
+    private var heroDisabledSegments: Set<SocialEngagementToolbarSegment> {
+        if !hasSelection { return [.worn] }
+        if wearingHasWornImage || canAddWornToSelectedOutfit { return [] }
+        return [.worn]
+    }
+
+    private var wearingThumbnails: [EventSelectedThumbnail] {
+        selectedOutfits.map { .outfit($0) } + selectedItems.map { .item($0) }
+    }
+
+    private var wearingHasWornImage: Bool {
+        wearingThumbnails.contains { $0.hasWornImage }
+    }
+
+    private var outfitNeedingWornImage: Outfit? {
+        selectedOutfits.first { !$0.hasWornImageData }
+    }
+
+    private var canAddWornToSelectedOutfit: Bool {
+        outfitNeedingWornImage != nil
+    }
+
+    private func saveWornImageToWearingOutfit(_ image: UIImage) {
+        guard let outfit = outfitNeedingWornImage,
+              let data = image.processForStorage() else { return }
+        outfit.wornImage = data
+        setUpdatedAt(outfit)
+        do {
+            try viewContext.save()
+            if outfit.isDraft != true {
+                SyncService.shared.syncOutfitWornUploadIfNeeded(outfit)
             }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            Spacer(minLength: 0)
-            if visibility == .private {
-                Text("Only Me")
+            heroSegment = .worn
+            refreshToken = UUID()
+        } catch {
+            print("Failed to save worn outfit image from OOTD: \(error.localizedDescription)")
+        }
+    }
+
+    private var dateRowValue: String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "EEE, MMM d"
+        return formatter.string(from: selectedDate)
+    }
+
+    private var dateRow: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text("Date")
+                .foregroundColor(.primary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 8)
+            // Compact DatePicker is nearly invisible; gray label shows the value like Event Add.
+            ZStack(alignment: .trailing) {
+                Text(dateRowValue)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                DatePicker(
+                    "Date",
+                    selection: $selectedDate,
+                    displayedComponents: [.date]
+                )
+                .labelsHidden()
+                .datePickerStyle(.compact)
+                .opacity(0.02)
+                .scaleEffect(x: 1.6, y: 1.2, anchor: .trailing)
             }
+            .frame(minHeight: 28, alignment: .trailing)
         }
         .listRowInsets(attributeRowInsets)
         .listRowSeparator(.hidden)
+        .onChange(of: selectedDate) { _, newValue in
+            let day = Calendar.current.startOfDay(for: newValue)
+            if selectedDate != day {
+                selectedDate = day
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Date, \(dateRowValue)")
+    }
+
+    private var privacyRow: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text("Profile Visibility")
+                .foregroundColor(.primary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 8)
+            Menu {
+                ForEach(WardrobeVisibility.allCases) { value in
+                    Button {
+                        visibility = value
+                    } label: {
+                        Label(value.menuLabel, systemImage: value.iconName)
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: visibility.iconName)
+                    Text(visibility.menuLabel)
+                        .font(.subheadline)
+                }
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .menuIndicator(.hidden)
+            .buttonStyle(.plain)
+        }
+        .listRowInsets(attributeRowInsets)
+        .listRowSeparator(.hidden)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Profile Visibility, \(visibility.menuLabel)")
     }
 
     private func sectionHeader(_ title: String, isExpanded: Binding<Bool>) -> some View {
@@ -434,15 +547,14 @@ struct OotdAddView: View {
     private func attemptSave() {
         guard canSave else { return }
         ensureDraftEvent()
-        guard let event = draftEvent else { return }
-        if EventTripDayWardrobe.shouldPromptSaveLooseItemsAsOutfit(on: event) {
-            showSaveAsOutfitAlert = true
-            return
-        }
-        commitSave(saveMultipleAsOutfit: nil)
+        guard draftEvent != nil else { return }
+
+        // Items-vs-outfit is decided in EventIndividualItemSelection when saving wardrobe
+        // from closet — do not prompt again on OOTD Save.
+        commitSave()
     }
 
-    private func commitSave(saveMultipleAsOutfit: Bool?) {
+    private func commitSave() {
         guard canSave else { return }
         ensureDraftEvent()
         guard let event = draftEvent else { return }
@@ -460,23 +572,10 @@ struct OotdAddView: View {
             setUpdatedAt(event)
         }
 
-        var newlyCreatedOutfit: Outfit?
-        if EventTripDayWardrobe.shouldMaterializeLooseItemsOnSave(
-            on: event,
-            saveMultipleAsOutfit: saveMultipleAsOutfit
-        ) {
-            newlyCreatedOutfit = EventTripDayWardrobe.materializeLooseItemsIfNeeded(
-                on: event,
-                userId: event.userId ?? calendarAccountUserId,
-                in: viewContext
-            )
-        }
+        // Loose items vs outfit already resolved when wardrobe was saved from closet.
 
         do {
             try viewContext.save()
-            if let outfit = newlyCreatedOutfit {
-                SyncService.shared.syncOutfitIfNeeded(outfit)
-            }
             SyncService.shared.syncEventIfNeeded(event)
             dismiss()
         } catch {
@@ -514,14 +613,8 @@ extension Event {
 
         if let itemsOrderedSet = items as? NSOrderedSet {
             for item in itemsOrderedSet.array as? [Item] ?? [] {
-                if let primaryPhoto = (item.photos as? Set<Photo>)?.first(where: { $0.isPrimary }),
-                   let data = primaryPhoto.data,
-                   let uiImage = UIImage(data: data) {
-                    return uiImage
-                }
-                if let imageData = item.image,
-                   let uiImage = UIImage(data: imageData) {
-                    return uiImage
+                if let image = item.calendarPreviewImage {
+                    return image
                 }
             }
         }
@@ -553,6 +646,31 @@ extension Event {
                let uiImage = UIImage(data: imageData) {
                 return uiImage
             }
+        }
+        return nil
+    }
+}
+
+extension Item {
+    /// Calendar / event-sheet preview: prefer grid `thumbnailData`, then full photo, then legacy `image`.
+    var calendarPreviewImage: UIImage? {
+        let photos = (photos as? Set<Photo>) ?? []
+        let ordered = photos.sorted { lhs, rhs in
+            if lhs.isPrimary != rhs.isPrimary { return lhs.isPrimary && !rhs.isPrimary }
+            return false
+        }
+        for photo in ordered {
+            if let thumbnailData = photo.thumbnailData, !thumbnailData.isEmpty,
+               let image = UIImage(data: thumbnailData) {
+                return image
+            }
+            if let data = photo.data, !data.isEmpty,
+               let image = UIImage(data: data) {
+                return image
+            }
+        }
+        if let imageData = image, let uiImage = UIImage(data: imageData) {
+            return uiImage
         }
         return nil
     }
