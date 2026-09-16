@@ -1,0 +1,26 @@
+---
+description: Deferred — OOTD Redress polish on other-user profile calendar (mostly shipped)
+globs: closet/Profile View/ProfileView.swift,closet/Outfit Views/Calendar Views/OotdAddView.swift,closet/Outfit Views/RedressDetailView.swift,closet/Outfit Views/OutfitAddView.swift,closet/Shared/NotificationsView.swift,closet/Services/**/*OutfitSuggestion*,closet/Services/**/*Redress*,SUPABASE_OUTFIT_SUGGESTIONS*.sql,SUPABASE_OUTFIT_SUGGESTION_EVENT_TARGET.sql
+alwaysApply: false
+---
+
+# Deferred: OOTD Redress polish (empty day cells shipped)
+
+**Status:** Empty other-user OOTD day-cell **Redress** menu is shipped (2026-09-09). Remaining polish below is optional.
+
+Related: `calendar-event-privacy-redress-deferred.mdc`, `other-user-profile-calendar-deferred.mdc`.
+
+## Shipped
+
+- Header Redress + EVENTS sheet; UPCOMING row pre-bind; `outfit_suggestions` event/OOTD targets.
+- Other-user empty day cells (today → future): menu **Redress** (SF Symbol) → same compose with `targetKind: .ootd` + that day’s `proposedDate`.
+- Past empty cells stay non-interactive. Gated by `canShowRedress` / header Redress availability.
+- Recipient Accept as OOTD / Replace / Option / Closet.
+
+## Still optional / later
+
+1. Suggester-only pending badge on day cell.
+2. Day-window “today” using **recipient** `user_profiles.timezone` (strip still uses device calendar).
+3. Settings → who may Redress.
+4. Replace/Remove on filled other-user OOTD cells (stubs on own/filled menus).
+5. **Menu Redress icon size:** On other-user calendar tab, empty day-cell menu → Redress option uses `Image("Redress.SFSymbol")` via `Label`. Make that icon **3×** the default menu icon size (`ProfileCalendarDayCell` empty Redress menu in `ProfileView.swift`).

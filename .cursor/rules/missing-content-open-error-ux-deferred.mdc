@@ -1,6 +1,6 @@
 ---
 description: Deferred — dedicated not-found / couldn’t-open UX for items, outfits, Redress, etc.
-globs: closet/Shared/NotificationsView.swift,closet/Outfit Views/PendingOutfitDetailView.swift,closet/Services/OutfitSuggestionMaterializer.swift
+globs: closet/Shared/NotificationsView.swift,closet/Outfit Views/RedressDetailView.swift,closet/Services/OutfitSuggestionMaterializer.swift
 alwaysApply: false
 ---
 
@@ -18,7 +18,7 @@ From notifications (`NotificationsView`):
 
 Elsewhere:
 
-- `PendingOutfitDetailView` uses alerts such as **Couldn't Update Redress**
+- `RedressDetailView` uses alerts such as **Couldn't Update Redress**
 - `OutfitSuggestionMaterializer` returns `"This Redress is no longer available."`
 
 These replace the list or push a bare text view. No shared empty state, retry, or Back-friendly missing-content page.

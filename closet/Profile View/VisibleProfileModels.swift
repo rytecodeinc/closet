@@ -230,7 +230,7 @@ enum RedressSuggestionViewerRole: Hashable {
     case submitter
 }
 
-struct PendingRedressNavigationDestination: Hashable, Identifiable {
+struct RedressDetailDestination: Hashable, Identifiable {
     let recipientUserId: UUID
     let wardrobeId: UUID
     let suggestionSummary: VisibleWardrobeOutfit
@@ -420,6 +420,12 @@ struct VisibleOutfitSuggestionDetail: Decodable, Identifiable, Hashable {
     let imageUrl: String?
     let createdAt: Date?
     let itemThumbnails: [VisibleOutfitItemThumb]
+    let eventId: UUID?
+    let proposedDate: Date?
+    let targetKind: String?
+    let eventName: String?
+    let eventHasWearingWardrobe: Bool
+    let suggesterCanManage: Bool
 
     enum CodingKeys: String, CodingKey {
         case id = "suggestion_id"
@@ -428,11 +434,49 @@ struct VisibleOutfitSuggestionDetail: Decodable, Identifiable, Hashable {
         case imageUrl = "image_url"
         case createdAt = "created_at"
         case itemThumbnails = "item_thumbnails"
+        case eventId = "event_id"
+        case proposedDate = "proposed_date"
+        case targetKind = "target_kind"
+        case eventName = "event_name"
+        case eventHasWearingWardrobe = "event_has_wearing_wardrobe"
+        case suggesterCanManage = "suggester_can_manage"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        proposedName = try c.decodeIfPresent(String.self, forKey: .proposedName)
+        proposedNotes = try c.decodeIfPresent(String.self, forKey: .proposedNotes)
+        imageUrl = try c.decodeIfPresent(String.self, forKey: .imageUrl)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
+        itemThumbnails = try c.decodeIfPresent([VisibleOutfitItemThumb].self, forKey: .itemThumbnails) ?? []
+        eventId = try c.decodeIfPresent(UUID.self, forKey: .eventId)
+        proposedDate = try c.decodeIfPresent(Date.self, forKey: .proposedDate)
+        targetKind = try c.decodeIfPresent(String.self, forKey: .targetKind)
+        eventName = try c.decodeIfPresent(String.self, forKey: .eventName)
+        eventHasWearingWardrobe = try c.decodeIfPresent(Bool.self, forKey: .eventHasWearingWardrobe) ?? false
+        suggesterCanManage = try c.decodeIfPresent(Bool.self, forKey: .suggesterCanManage) ?? true
     }
 
     var collageImageURL: URL? {
         guard let imageUrl, let url = URL(string: imageUrl) else { return nil }
         return url
+    }
+
+    var redressTargetKind: RedressTargetKind {
+        RedressTargetKind(rawValue: targetKind ?? "none") ?? .none
+    }
+
+    var eventContextLabel: String? {
+        switch redressTargetKind {
+        case .none:
+            return nil
+        case .ootd:
+            return "Outfit of the Day"
+        case .event:
+            let trimmed = eventName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? "Event" : trimmed
+        }
     }
 }
 

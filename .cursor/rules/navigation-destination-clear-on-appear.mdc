@@ -29,7 +29,7 @@ When a screen **owns** a nested push via `navigationDestination(item:)` (Item �
 
 - `ItemDetailView` → `OutfitAddView` / paired `ItemDetailView` / `OutfitDetailView`
 - `OutfitDetailView` → `ItemDetailView`
-- `PendingOutfitDetailView` → Edit `OutfitAddView` (`editRedressDestination`)
+- `RedressDetailView` → Edit `OutfitAddView` (`editRedressDestination`)
 
 ## Don’t confuse with Profile root ownership
 

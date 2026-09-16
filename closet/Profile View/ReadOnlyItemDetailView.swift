@@ -50,10 +50,11 @@ struct ReadOnlyItemDetailView: View {
     /// Own-profile: heart reflects Core Data favorite (not social like).
     @State private var isOwnFavorite = false
     /// Friends-style nested push — see `.cursor/rules/profile-nested-navigation.mdc`.
-    @State private var redressDestination: ItemRedressDestination?
+    @State private var redressDestination: RedressItemDestination?
     @State private var showShareSheet = false
     @State private var isPreparingShare = false
     @State private var shareItems: [Any] = []
+    @State private var showShareFriendsSheet = false
 
     private var screenWidth: CGFloat { UIScreen.main.bounds.width }
 
@@ -264,6 +265,13 @@ struct ReadOnlyItemDetailView: View {
                 shareItems = []
             }
         }
+        .sheet(isPresented: Binding(
+            get: { appCapabilities.enablesFriendsAndSharing && isViewingOwnContent && showShareFriendsSheet },
+            set: { showShareFriendsSheet = $0 }
+        )) {
+            ShareItemFriendsSheet(targetId: itemSummary.id)
+                .environmentObject(supabaseService)
+        }
         .onAppear {
             tabBarHideState?.shouldHideTabBar = true
         }
@@ -393,6 +401,7 @@ struct ReadOnlyItemDetailView: View {
                             segmentSelection: Binding(
                                 get: { heroCarouselPage == 0 ? .tshirt : .worn },
                                 set: { segment in
+                                    guard segment != .worn || hasWornPhoto else { return }
                                     withAnimation {
                                         heroCarouselPage = segment == .tshirt ? 0 : 1
                                     }
@@ -405,13 +414,14 @@ struct ReadOnlyItemDetailView: View {
                             showsLikeButton: true,
                             isLikeInteractive: canToggleLike,
                             showsRedressButton: canRedress,
-                            // Deferred: share → social messaging (see `.cursor/rules/readonly-detail-share-messaging-deferred.mdc`).
-                            showsShareButton: false,
+                            // Own profile: friends share sheet. Other users: deferred messaging.
+                            showsShareButton: isViewingOwnContent && appCapabilities.enablesFriendsAndSharing,
                             showsMoveToClosetButton: false,
-                            showsWornSegment: photoURL(for: "worn") != nil,
+                            showsWornSegment: true,
+                            disabledSegments: hasWornPhoto ? [] : [.worn],
                             onLike: { toggleLike() },
                             onRedress: { openRedress() },
-                            onShare: {},
+                            onShare: { showShareFriendsSheet = true },
                             onMoveToCloset: {}
                         )
                     }
@@ -552,7 +562,7 @@ struct ReadOnlyItemDetailView: View {
 
     private func openRedress() {
         guard canRedress else { return }
-        let destination = ItemRedressDestination(
+        let destination = RedressItemDestination(
             id: UUID(),
             recipient: resolvedOwnerProfile,
             item: itemForRedress,

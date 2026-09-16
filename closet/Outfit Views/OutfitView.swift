@@ -46,13 +46,13 @@ struct OutfitView: View {
             shaped
                 .overlay(alignment: .bottomLeading) { favoriteGradientOverlay }
                 .overlay(alignment: .bottomLeading) { favoriteHeartOverlay }
-                .overlay(alignment: .bottomTrailing) { redressSuggesterAvatarOverlay }
+                .overlay(alignment: .topLeading) { redressSuggesterAvatarOverlay }
         } else {
             shaped
                 .frame(minWidth: 120, minHeight: 120)
                 .overlay(alignment: .bottomLeading) { favoriteGradientOverlay }
                 .overlay(alignment: .bottomLeading) { favoriteHeartOverlay }
-                .overlay(alignment: .bottomTrailing) { redressSuggesterAvatarOverlay }
+                .overlay(alignment: .topLeading) { redressSuggesterAvatarOverlay }
         }
     }
 
@@ -68,7 +68,7 @@ struct OutfitView: View {
                     }
                     .overlay(alignment: .bottomLeading) { favoriteGradientOverlay }
                     .overlay(alignment: .bottomLeading) { favoriteHeartOverlay }
-                    .overlay(alignment: .bottomTrailing) { redressSuggesterAvatarOverlay }
+                    .overlay(alignment: .topLeading) { redressSuggesterAvatarOverlay }
             } else {
                 Rectangle()
                     .aspectRatio(1, contentMode: .fill)
@@ -80,7 +80,7 @@ struct OutfitView: View {
                     }
                     .overlay(alignment: .bottomLeading) { favoriteGradientOverlay }
                     .overlay(alignment: .bottomLeading) { favoriteHeartOverlay }
-                    .overlay(alignment: .bottomTrailing) { redressSuggesterAvatarOverlay }
+                    .overlay(alignment: .topLeading) { redressSuggesterAvatarOverlay }
             }
         }
     }
@@ -117,14 +117,8 @@ struct OutfitView: View {
     @ViewBuilder
     private var redressSuggesterAvatarOverlay: some View {
         if showsRedressSuggesterAvatar, let profile = outfit.redressSuggesterProfile {
-            GeometryReader { geo in
-                RedressSuggesterAvatarBadge(
-                    profile: profile,
-                    size: max(22, geo.size.width * 0.28)
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            RedressSuggesterAvatarBadge(profile: profile)
                 .padding(6)
-            }
         }
     }
 }

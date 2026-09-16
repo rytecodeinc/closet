@@ -1,5 +1,5 @@
 //
-//  PendingOutfitDetailView.swift
+//  RedressDetailView.swift
 //  closet
 //
 //  Read-only detail for a pending Redress outfit suggestion (recipient or submitter).
@@ -8,7 +8,7 @@
 import SwiftUI
 import CoreData
 
-struct PendingOutfitDetailView: View {
+struct RedressDetailView: View {
     let recipientUserId: UUID
     let wardrobeId: UUID
     let suggestionSummary: VisibleWardrobeOutfit
@@ -44,8 +44,9 @@ struct PendingOutfitDetailView: View {
     @State private var suggestionActionError: String?
     @State private var acceptedOutfit: Outfit?
     @State private var showWithdrawConfirmation = false
+    @State private var showAcceptOutcomeDialog = false
     @State private var profileToView: PublicUserProfile?
-    @State private var editRedressDestination: PendingRedressEditDestination?
+    @State private var editRedressDestination: RedressEditDestination?
 
     private var screenWidth: CGFloat { UIScreen.main.bounds.width }
 
@@ -86,7 +87,25 @@ struct PendingOutfitDetailView: View {
     }
 
     private var showsSubmitterActions: Bool {
-        viewerRole == .submitter && appCapabilities.enablesFriendsAndSharing
+        viewerRole == .submitter
+            && appCapabilities.enablesFriendsAndSharing
+            && (detail?.suggesterCanManage ?? true)
+    }
+
+    private var redressTargetKind: RedressTargetKind {
+        detail?.redressTargetKind
+            ?? redressContext?.redressTargetKind
+            ?? .none
+    }
+
+    private var eventHasWearingWardrobe: Bool {
+        detail?.eventHasWearingWardrobe
+            ?? redressContext?.eventHasWearingWardrobe
+            ?? false
+    }
+
+    private var eventContextLabel: String? {
+        detail?.eventContextLabel ?? redressContext?.eventContextLabel
     }
 
     private var showsActionButtonsRow: Bool {
@@ -210,6 +229,7 @@ struct PendingOutfitDetailView: View {
                 editingProposedName: destination.proposedName,
                 editingProposedNotes: destination.proposedNotes,
                 editingItemThumbnails: destination.itemThumbnails,
+                preselectedEventBinding: destination.eventBinding,
                 sessionID: destination.id,
                 onRedressSent: {
                     onSuggestionResolved?()
@@ -218,7 +238,7 @@ struct PendingOutfitDetailView: View {
             )
             .id(destination.id)
             .onAppear {
-                print("🧭 [PendingOutfitDetailView] OutfitAddView appeared; resetting editRedressDestination to nil.")
+                print("🧭 [RedressDetailView] OutfitAddView appeared; resetting editRedressDestination to nil.")
                 editRedressDestination = nil
             }
         }
@@ -307,6 +327,22 @@ struct PendingOutfitDetailView: View {
                     }
                 } header: {
                     attributesSectionHeader
+                }
+
+                if let eventContextLabel {
+                    Section {
+                        HStack {
+                            Image(systemName: redressTargetKind == .ootd ? "hanger" : "calendar")
+                            Text(eventContextLabel)
+                            Spacer()
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .listRowInsets(EdgeInsets(top: 10, leading: 20, bottom: 10, trailing: 20))
+                    } header: {
+                        Text("EVENTS")
+                            .fontWeight(.semibold)
+                    }
                 }
 
                 ReadOnlyOutfitHistorySection(
@@ -719,7 +755,11 @@ struct PendingOutfitDetailView: View {
     private var redressRecipientActionsRow: some View {
         HStack(spacing: 8) {
             Button {
-                Task { await respondToSuggestion(accept: true) }
+                if redressTargetKind == .none {
+                    Task { await respondToSuggestion(accept: true, outcome: .closet) }
+                } else {
+                    showAcceptOutcomeDialog = true
+                }
             } label: {
                 HStack(spacing: 6) {
                     if isRespondingToSuggestion {
@@ -765,6 +805,45 @@ struct PendingOutfitDetailView: View {
             .buttonStyle(.plain)
             .disabled(isRespondingToSuggestion)
         }
+        .confirmationDialog(
+            eventContextLabel.map { "Accept Redress for \($0)" } ?? "Accept Redress",
+            isPresented: $showAcceptOutcomeDialog,
+            titleVisibility: .visible
+        ) {
+            if redressTargetKind == .ootd {
+                if eventHasWearingWardrobe {
+                    Button("Replace Outfit of the Day") {
+                        Task { await respondToSuggestion(accept: true, outcome: .replaceOotd) }
+                    }
+                } else {
+                    Button("Accept as Outfit of the Day") {
+                        Task { await respondToSuggestion(accept: true, outcome: .ootd) }
+                    }
+                }
+                Button("Accept as Option") {
+                    Task { await respondToSuggestion(accept: true, outcome: .option) }
+                }
+            } else {
+                if eventHasWearingWardrobe {
+                    Button("Replace Wearing") {
+                        Task { await respondToSuggestion(accept: true, outcome: .replaceWearing) }
+                    }
+                } else {
+                    Button("Accept as Wearing") {
+                        Task { await respondToSuggestion(accept: true, outcome: .wearing) }
+                    }
+                }
+                Button("Accept as Option") {
+                    Task { await respondToSuggestion(accept: true, outcome: .option) }
+                }
+            }
+            Button("Save to Closet") {
+                Task { await respondToSuggestion(accept: true, outcome: .closet) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Choose how to apply this Redress.")
+        }
     }
 
     @ViewBuilder
@@ -802,13 +881,23 @@ struct PendingOutfitDetailView: View {
 
             Button {
                 guard let recipient = recipientProfileForEdit else { return }
-                editRedressDestination = PendingRedressEditDestination(
+                editRedressDestination = RedressEditDestination(
                     suggestionId: suggestionSummary.id,
                     wardrobeId: wardrobeId,
                     recipient: recipient,
                     proposedName: detail?.proposedName ?? suggestionSummary.name,
                     proposedNotes: detail?.proposedNotes,
-                    itemThumbnails: detail?.itemThumbnails ?? []
+                    itemThumbnails: detail?.itemThumbnails ?? [],
+                    eventBinding: {
+                        guard let detail, detail.redressTargetKind != .none else { return nil }
+                        return RedressEventBinding(
+                            eventId: detail.eventId,
+                            proposedDate: detail.proposedDate,
+                            targetKind: detail.redressTargetKind,
+                            displayName: detail.eventContextLabel ?? "Event",
+                            hasWearingWardrobe: detail.eventHasWearingWardrobe
+                        )
+                    }()
                 )
             } label: {
                 HStack(spacing: 6) {
@@ -884,7 +973,7 @@ struct PendingOutfitDetailView: View {
         }
     }
 
-    private func respondToSuggestion(accept: Bool) async {
+    private func respondToSuggestion(accept: Bool, outcome: RedressAcceptOutcome? = nil) async {
         guard let recipientUserId = authSession.userId else { return }
         let suggestionId = suggestionSummary.id
 
@@ -903,7 +992,12 @@ struct PendingOutfitDetailView: View {
                     in: viewContext,
                     supabaseService: supabaseService
                 )
-                try await supabaseService.respondToOutfitSuggestion(suggestionId: suggestionId, accept: true)
+                let resolvedOutcome = outcome ?? (redressTargetKind == .none ? .closet : .wearing)
+                try await supabaseService.respondToOutfitSuggestion(
+                    suggestionId: suggestionId,
+                    accept: true,
+                    outcome: resolvedOutcome
+                )
                 await markRedressNotificationReadIfNeeded(suggestionId: suggestionId)
                 // Suggestion collage is superseded by the materialized outfit collage upload.
                 await deleteSuggestionImageFromR2IfPossible()
@@ -912,6 +1006,7 @@ struct PendingOutfitDetailView: View {
                     outfit.persistRedressHistory(from: context)
                 }
                 _ = outfit.persistRedressSuggesterIfNeeded(from: suggestionSummary)
+                applyAcceptedOutfit(outfit, outcome: resolvedOutcome)
                 setUpdatedAt(outfit)
                 try viewContext.save()
                 SyncService.shared.syncOutfitIfNeeded(outfit)
@@ -942,6 +1037,74 @@ struct PendingOutfitDetailView: View {
         await MainActor.run {
             isRespondingToSuggestion = false
         }
+    }
+
+    private func applyAcceptedOutfit(_ outfit: Outfit, outcome: RedressAcceptOutcome) {
+        switch outcome {
+        case .closet:
+            return
+        case .wearing, .replaceWearing, .ootd, .replaceOotd:
+            guard let event = resolveTargetEventForAccept(createOotdIfNeeded: outcome == .ootd || outcome == .replaceOotd) else {
+                return
+            }
+            if outcome == .replaceWearing || outcome == .replaceOotd || outcome == .wearing || outcome == .ootd {
+                if let existingOutfits = event.outfits as? Set<Outfit> {
+                    for existing in existingOutfits {
+                        event.removeFromOutfits(existing)
+                    }
+                }
+                if let existingItems = event.items as? NSOrderedSet {
+                    event.removeFromItems(existingItems)
+                }
+            }
+            event.addToOutfits(outfit)
+            setUpdatedAt(event)
+            SyncService.shared.syncEventIfNeeded(event)
+        case .option:
+            guard let event = resolveTargetEventForAccept(createOotdIfNeeded: false) else { return }
+            let option = EventWardrobeOptions.createOption(
+                on: event,
+                userId: authSession.userId?.uuidString,
+                in: viewContext
+            )
+            option.addToOutfits(outfit)
+            setUpdatedAt(event)
+            SyncService.shared.syncEventIfNeeded(event)
+        }
+    }
+
+    private func resolveTargetEventForAccept(createOotdIfNeeded: Bool) -> Event? {
+        let eventId = detail?.eventId ?? redressContext?.eventId
+        if let eventId {
+            let request: NSFetchRequest<Event> = Event.fetchRequest()
+            request.fetchLimit = 1
+            request.predicate = NSPredicate(format: "id == %@", eventId as CVarArg)
+            if let existing = try? viewContext.fetch(request).first {
+                return existing
+            }
+        }
+
+        guard createOotdIfNeeded || redressTargetKind == .ootd else { return nil }
+
+        let day: Date = {
+            if let proposed = detail?.proposedDate ?? redressContext?.proposedDate {
+                return Calendar.current.startOfDay(for: proposed)
+            }
+            return Calendar.current.startOfDay(for: Date())
+        }()
+
+        let event = Event(context: viewContext)
+        event.id = eventId ?? UUID()
+        event.userId = authSession.userId?.uuidString
+        event.eventVisibility = .friends
+        event.startDate = day
+        event.endDate = day
+        event.date = day
+        event.name = Event.ootdDisplayName
+        event.theme = Event.ootdThemeMarker
+        event.timestamp = Date()
+        setCreatedAndUpdatedAt(event)
+        return event
     }
 
     private func markRedressNotificationReadIfNeeded(suggestionId: UUID) async {
@@ -978,13 +1141,14 @@ struct PendingOutfitDetailView: View {
 }
 
 /// Edit Redress push payload (`navigationDestination(item:)`).
-struct PendingRedressEditDestination: Identifiable, Hashable {
+struct RedressEditDestination: Identifiable, Hashable {
     let suggestionId: UUID
     let wardrobeId: UUID
     let recipient: PublicUserProfile
     let proposedName: String?
     let proposedNotes: String?
     let itemThumbnails: [VisibleOutfitItemThumb]
+    var eventBinding: RedressEventBinding? = nil
 
     var id: UUID { suggestionId }
 }

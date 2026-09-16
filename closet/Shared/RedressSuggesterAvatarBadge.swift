@@ -9,12 +9,12 @@ import SwiftUI
 
 struct RedressSuggesterAvatarBadge: View {
     let profile: PublicUserProfile
-    let size: CGFloat
+    /// Matches event group overview grid cells.
+    var size: CGFloat = 28
 
     var body: some View {
         PublicUserProfileAvatarView(profile: profile, size: size)
-            .overlay(Circle().stroke(Color.white, lineWidth: max(1, size * 0.04)))
-            .shadow(color: .black.opacity(0.15), radius: 2, x: 0, y: 1)
+            .overlay(Circle().strokeBorder(Color(.systemBackground), lineWidth: 1.5))
     }
 }
 

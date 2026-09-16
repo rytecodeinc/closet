@@ -1,6 +1,6 @@
 ---
 description: Deferred — rename outfit_suggestions → redress_request (table, RPCs, notifications, Swift)
-globs: SUPABASE_OUTFIT_SUGGESTIONS*.sql,SUPABASE_*REDRESS*.sql,SUPABASE_*OUTFIT*.sql,closet/Services/SupabaseService.swift,closet/Services/OutfitSuggestionMaterializer.swift,closet/Shared/NotificationsView.swift,closet/Outfit Views/PendingOutfitDetailView.swift,closet/Outfit Views/OutfitAddView.swift,closet/Profile View/VisibleProfileModels.swift,redress-item-photos-api/worker.js,supabase/functions/send-push/index.ts
+globs: SUPABASE_OUTFIT_SUGGESTIONS*.sql,SUPABASE_*REDRESS*.sql,SUPABASE_*OUTFIT*.sql,closet/Services/SupabaseService.swift,closet/Services/OutfitSuggestionMaterializer.swift,closet/Shared/NotificationsView.swift,closet/Outfit Views/RedressDetailView.swift,closet/Outfit Views/OutfitAddView.swift,closet/Profile View/VisibleProfileModels.swift,redress-item-photos-api/worker.js,supabase/functions/send-push/index.ts
 alwaysApply: false
 ---
 
