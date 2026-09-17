@@ -14,11 +14,13 @@ import CoreData
 enum CalendarRoute: Hashable {
     case eventDetail(String)
     case createEvent(id: UUID, initialDate: Date)
-    /// Low-effort Outfit of the Day add (`OotdAddView`).
+    /// Unused for OOTD create (calendar / day sheet persist a draft and push `.items`). Kept for path compatibility.
     case createOotd(id: UUID, initialDate: Date)
     case editEvent(String)
     case location
     case items(String)
+    /// Wardrobe option items/outfits picker (`EventWardrobeOption` object URI).
+    case optionItems(eventURI: String, optionURI: String)
     case itemsFilter
     case outfitsFilter
 }
@@ -45,6 +47,10 @@ final class EventItemsSelectionDraft: ObservableObject {
     let outfitFilterModel = OutfitFilterModel()
     let tabBarHideState = TabBarHideState()
 
+    /// While Event Add is on-screen, wardrobe path destinations (`items` / `optionItems`) resolve
+    /// objects in this child editing context instead of the store context.
+    weak var eventAddEditingContext: NSManagedObjectContext?
+
     private var cancellables = Set<AnyCancellable>()
 
     init() {
@@ -57,5 +63,9 @@ final class EventItemsSelectionDraft: ObservableObject {
         tabBarHideState.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+    }
+
+    var persistsWardrobeSelectionToStore: Bool {
+        eventAddEditingContext == nil
     }
 }

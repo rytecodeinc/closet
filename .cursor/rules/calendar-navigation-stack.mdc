@@ -10,7 +10,7 @@ alwaysApply: false
 
 - `ContentView` presents **bare** `CalendarView()` (no wrapper `NavigationStack`).
 - **One** `NavigationStack(path:)` **inside** `CalendarView`, same as Closet / Wishlist.
-- Path: **Calendar → EventDetail / OotdDetail and/or EventAdd/Edit or OotdAdd → Location or Items**.
+- Path: **Calendar → EventDetail / OotdDetail and/or EventAdd/Edit or OotdAdd → Location or Items**. OOTD **create** from Calendar / day sheet skips `OotdAdd` and pushes Items (closet picker), matching Profile calendar OOTD add.
 - Do **not** nest `NavigationStack` inside `EventDetailView` / `OotdDetailView` / `EventAddView` / `OotdAddView`.
 - Do **not** register Location / Items with `navigationDestination(item:)` on Event Add.
 
@@ -22,10 +22,10 @@ Register **all** of these on Calendar’s stack with `navigationDestination(for:
 |---|---|
 | Calendar → EventDetail (or OotdDetail when `event.isOutfitOfTheDay`) | `.eventDetail(uri)` |
 | Calendar → EventAdd (create) | `.createEvent(id:initialDate:)` |
-| Calendar → OotdAdd (create) | `.createOotd(id:initialDate:)` |
+| Calendar / day sheet → OOTD closet picker (create) | persist private OOTD draft, then `.items(uri)` (same as Profile calendar OOTD add) |
 | EventDetail → EventAdd (edit); OotdDetail → OotdAdd (edit) | `.editEvent(uri)` |
 | EventAdd → Location | `.location` |
-| EventAdd / OotdAdd → Items | `.items(uri)` |
+| EventAdd / OotdAdd / OOTD add → Items | `.items(uri)` |
 | Items → Item filter | `.itemsFilter` |
 | Items → Outfit filter | `.outfitsFilter` |
 

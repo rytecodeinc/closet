@@ -16,11 +16,16 @@ struct OotdDetailView: View {
 
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.appCapabilities) private var appCapabilities
+    @EnvironmentObject private var authSession: AuthSession
+    @EnvironmentObject private var supabaseService: SupabaseService
 
     @State private var isWhenExpanded = true
     @State private var isWhoExpanded = true
+    @State private var isWhatExpanded = true
     @State private var refreshToken = UUID()
     @State private var heroSegment: SocialEngagementToolbarSegment = .tshirt
+    @State private var pendingRedressCount = 0
+    @State private var showRedressReview = false
 
     private var selectedItems: [Item] {
         if let ordered = event.items as? NSOrderedSet {
@@ -36,6 +41,17 @@ struct OotdDetailView: View {
 
     private var hasSelection: Bool {
         !selectedItems.isEmpty || !selectedOutfits.isEmpty
+    }
+
+    private var isEventOwner: Bool {
+        guard let eventUserId = event.userId else { return true }
+        return authSession.userId?.uuidString == eventUserId
+    }
+
+    private var showsRedressReviewToolbarButton: Bool {
+        appCapabilities.enablesFriendsAndSharing
+            && isEventOwner
+            && pendingRedressCount > 0
     }
 
     private var attributeRowInsets: EdgeInsets {
@@ -73,6 +89,15 @@ struct OotdDetailView: View {
             }
 
             Section {
+                if isWhatExpanded {
+                    detailFieldRow(label: "Name", value: Event.ootdDisplayName)
+                }
+            } header: {
+                sectionHeader("WHAT", isExpanded: $isWhatExpanded)
+            }
+            .listSectionSpacing(4)
+
+            Section {
                 if isWhenExpanded {
                     detailFieldRow(label: "Date", value: dateDisplayText)
                 }
@@ -85,12 +110,24 @@ struct OotdDetailView: View {
         .scrollIndicators(.hidden)
         .id(refreshToken)
         .background(Color(.systemBackground))
-        .navigationTitle("Outfit of the Day")
+        .navigationTitle("Event Details")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(tabBarHideState.shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
         .onAppear { tabBarHideState.shouldHideTabBar = true }
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if showsRedressReviewToolbarButton {
+                    Button {
+                        showRedressReview = true
+                    } label: {
+                        Image("Redress.SFSymbol")
+                            .resizable()
+                            .renderingMode(.template)
+                            .scaledToFit()
+                            .frame(width: 18, height: 18)
+                    }
+                    .accessibilityLabel("Review Redress")
+                }
                 Button("Edit") {
                     navigationPath.append(
                         CalendarRoute.editEvent(event.objectID.uriRepresentation().absoluteString)
@@ -98,9 +135,41 @@ struct OotdDetailView: View {
                 }
             }
         }
+        .navigationDestination(isPresented: $showRedressReview) {
+            RedressReviewView(
+                event: event,
+                tabBarHideState: tabBarHideState,
+                backButtonTitle: "Outfit of the Day"
+            )
+        }
+        .task(id: event.id) {
+            await refreshPendingRedressCount()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("Closet.PendingRedressResolved"))) { _ in
+            Task { await refreshPendingRedressCount() }
+        }
         .onChange(of: navigationPath.count) { _, _ in
             viewContext.refresh(event, mergeChanges: true)
             refreshToken = UUID()
+        }
+    }
+
+    @MainActor
+    private func refreshPendingRedressCount() async {
+        guard appCapabilities.enablesFriendsAndSharing,
+              isEventOwner,
+              let eventId = event.id else {
+            pendingRedressCount = 0
+            return
+        }
+        do {
+            let rows = try await supabaseService.fetchRecipientOutfitSuggestionsForEvent(
+                eventId: eventId,
+                forceRefresh: true
+            )
+            pendingRedressCount = rows.count
+        } catch {
+            print("⚠️ Failed to load OOTD Redress count: \(error.localizedDescription)")
         }
     }
 

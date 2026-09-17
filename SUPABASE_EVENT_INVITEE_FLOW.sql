@@ -123,6 +123,77 @@ $$;
 GRANT EXECUTE ON FUNCTION public.get_event_invite_preview(uuid) TO authenticated;
 
 -- ---------------------------------------------------------------------------
+-- All pending invites for the signed-in user (profile calendar INVITATIONS)
+-- ---------------------------------------------------------------------------
+
+DROP FUNCTION IF EXISTS public.get_my_pending_event_invites();
+
+CREATE OR REPLACE FUNCTION public.get_my_pending_event_invites()
+RETURNS TABLE (
+    event_id uuid,
+    name text,
+    theme text,
+    occasion text,
+    notes text,
+    location text,
+    full_address text,
+    latitude double precision,
+    longitude double precision,
+    start_date timestamptz,
+    end_date timestamptz,
+    visibility text,
+    host_user_id uuid,
+    host_username text,
+    host_display_name text,
+    host_avatar_url text,
+    participant_status text,
+    invited_by uuid
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_uid uuid := auth.uid();
+BEGIN
+    IF v_uid IS NULL THEN
+        RAISE EXCEPTION 'Not authenticated';
+    END IF;
+
+    RETURN QUERY
+    SELECT
+        e.id,
+        e.name,
+        e.theme,
+        e.occasion,
+        e.notes,
+        e.location,
+        e.full_address,
+        e.latitude,
+        e.longitude,
+        e.start_date,
+        e.end_date,
+        e.visibility,
+        up.user_id,
+        up.username,
+        up.display_name,
+        up.avatar_url,
+        ep.status,
+        ep.invited_by
+    FROM public.event_participants ep
+    INNER JOIN public.events e ON e.id = ep.event_id
+    INNER JOIN public.user_profiles up ON up.user_id = e.user_id
+    WHERE ep.user_id = v_uid
+      AND ep.status = 'pending'
+      AND ep.role = 'guest'
+      AND COALESCE(e.is_soft_deleted, false) = false
+    ORDER BY e.start_date NULLS LAST, ep.created_at ASC;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.get_my_pending_event_invites() TO authenticated;
+
+-- ---------------------------------------------------------------------------
 -- Participants: owner, accepted guest, OR pending invitee
 -- ---------------------------------------------------------------------------
 
@@ -261,6 +332,9 @@ BEGIN
           AND COALESCE(o.is_soft_deleted, false) = false
           AND COALESCE(o.is_draft, false) = false
     ) wardrobe
+    -- Invite preview only surfaces looks with a displayable image (cleared host wardrobe = empty hero).
+    WHERE wardrobe.image_url IS NOT NULL
+      AND btrim(wardrobe.image_url) <> ''
     ORDER BY wardrobe.sort_order ASC, wardrobe.entry_kind ASC;
 END;
 $$;
@@ -435,13 +509,7 @@ BEGIN
         ELSE to_char(v_start AT TIME ZONE 'UTC', 'Dy, Mon FMDD')
     END;
 
-    v_title := v_label
-        || ' has sent you an invitation to '
-        || coalesce(nullif(trim(v_event_name), ''), 'an event')
-        || CASE
-            WHEN v_date_label IS NULL THEN ''
-            ELSE ' on ' || v_date_label
-           END;
+    v_title := v_label || ' invited you';
 
     -- Replace prior unread invite for this participant; keep one actionable row.
     DELETE FROM public.notifications n
