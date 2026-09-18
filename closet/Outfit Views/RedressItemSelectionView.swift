@@ -89,11 +89,8 @@ struct RedressItemSelectionView: View {
     @StateObject private var filterModel = ItemFilterModel()
     @FocusState private var isSearchFocused: Bool
 
-    private var filteredWardrobes: [VisibleWardrobe] {
-        let targetType = itemTypeSegment == .wishlist ? "wishlist" : "closet"
-        return wardrobes.filter { wardrobe in
-            guard wardrobe.wardrobeType == targetType else { return false }
-            // Match get_redress_wardrobes: never offer private; friends-only only when API returned it.
+    private var selectableWardrobes: [VisibleWardrobe] {
+        wardrobes.filter { wardrobe in
             switch wardrobe.wardrobeVisibility {
             case .public, .friends:
                 return true
@@ -101,6 +98,11 @@ struct RedressItemSelectionView: View {
                 return false
             }
         }
+    }
+
+    private var filteredWardrobes: [VisibleWardrobe] {
+        let targetType = itemTypeSegment == .wishlist ? "wishlist" : "closet"
+        return selectableWardrobes.filter { $0.wardrobeType == targetType }
     }
 
     private var wardrobeTitle: String {
@@ -123,10 +125,7 @@ struct RedressItemSelectionView: View {
         VStack(spacing: 0) {
             SelectionPanelHeader(
                 title: wardrobeTitle,
-                onTitleTap: { showWardrobeSelection = true },
-                actionPlacement: .barAboveTitle,
-                leading: { itemTypeMenuPicker },
-                trailing: { EmptyView() }
+                onTitleTap: { showWardrobeSelection = true }
             )
 
             selectionActionsBar
@@ -146,9 +145,24 @@ struct RedressItemSelectionView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if displayedItems.isEmpty {
-                    Text(items.isEmpty ? "No items in this wardrobe" : "No matching items")
+                    VStack(spacing: 12) {
+                        Image(systemName: "tshirt")
+                            .font(.system(size: 40))
+                            .foregroundStyle(.secondary)
+                        Text(items.isEmpty ? "No items" : "No matching items")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                        Text(
+                            items.isEmpty
+                                ? "This wardrobe doesn’t have any items yet."
+                                : "Try adjusting your filters or search."
+                        )
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .multilineTextAlignment(.center)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         LazyVGrid(
@@ -181,28 +195,35 @@ struct RedressItemSelectionView: View {
             resetFiltersForNewSession()
             bootstrapWardrobeIfNeeded()
         }
-        .navigationDestination(isPresented: $showFilter) {
-            RedressItemFilterView(filterModel: filterModel)
+        // Sheets (not nested `navigationDestination(isPresented:)`) — same orphan/freeze
+        // pattern as OutfitItemSelectionView inside Outfit Add’s items sheet stack.
+        .sheet(isPresented: $showFilter) {
+            NavigationStack {
+                RedressItemFilterView(filterModel: filterModel)
+            }
         }
         .onChange(of: itemTypeSegment) { _, _ in
-            bootstrapWardrobeForCurrentSegment()
+            syncSelectedWardrobeToItemTypeSegment()
             Task { await loadItems() }
         }
         .onChange(of: selectedWardrobe?.id) { _, _ in
+            if let wardrobe = selectedWardrobe {
+                let segment: OutfitItemTypeSegment =
+                    wardrobe.wardrobeType == "wishlist" ? .wishlist : .closet
+                if itemTypeSegment != segment {
+                    itemTypeSegment = segment
+                }
+            }
             Task { await loadItems() }
         }
         .onChange(of: canvasItemCount) { _, _ in
             // Refresh grid checkmarks when canvas changes.
         }
-        // Same as OutfitItemSelectionView: sheet for wardrobe pick (not a nested nav push).
-        // Pushing from this sheet cancels `.task` / re-applies source wardrobe and undoes the tap.
         .sheet(isPresented: $showWardrobeSelection) {
-            NavigationStack {
-                RedressWardrobeSelectionView(
-                    wardrobes: filteredWardrobes,
-                    selectedWardrobe: $selectedWardrobe
-                )
-            }
+            RedressWardrobeSelectionView(
+                wardrobes: selectableWardrobes,
+                selectedWardrobe: $selectedWardrobe
+            )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
@@ -222,25 +243,12 @@ struct RedressItemSelectionView: View {
         )
     }
 
-    private var itemTypeMenuPicker: some View {
-        Menu {
-            Picker("Item Type", selection: $itemTypeSegment) {
-                Text(OutfitItemTypeSegment.closet.rawValue).tag(OutfitItemTypeSegment.closet)
-                Text(OutfitItemTypeSegment.wishlist.rawValue).tag(OutfitItemTypeSegment.wishlist)
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(itemTypeSegment.rawValue)
-                    .font(.subheadline.weight(.semibold))
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption.weight(.semibold))
-            }
-            .foregroundStyle(.primary)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
+    private func syncSelectedWardrobeToItemTypeSegment() {
+        let targetType = itemTypeSegment == .wishlist ? "wishlist" : "closet"
+        if let selected = selectedWardrobe, selected.wardrobeType == targetType {
+            return
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Item type, \(itemTypeSegment.rawValue)")
+        bootstrapWardrobeForCurrentSegment()
     }
 
     private func resetFiltersForNewSession() {
@@ -396,11 +404,82 @@ private struct RedressWardrobeSelectionView: View {
     @Binding var selectedWardrobe: VisibleWardrobe?
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedTab: String
+
+    init(wardrobes: [VisibleWardrobe], selectedWardrobe: Binding<VisibleWardrobe?>) {
+        self.wardrobes = wardrobes
+        self._selectedWardrobe = selectedWardrobe
+        let initialType = selectedWardrobe.wrappedValue?.wardrobeType ?? "closet"
+        _selectedTab = State(initialValue: initialType == "wishlist" ? "Wishlist" : "Closet")
+    }
+
+    private var closets: [VisibleWardrobe] {
+        wardrobes
+            .filter { $0.wardrobeType == "closet" }
+            .sorted { lhs, rhs in
+                switch (lhs.createdAt, rhs.createdAt) {
+                case let (l?, r?):
+                    if l != r { return l < r }
+                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                case (nil, nil):
+                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                }
+            }
+    }
+
+    private var wishlists: [VisibleWardrobe] {
+        wardrobes
+            .filter { $0.wardrobeType == "wishlist" }
+            .sorted { lhs, rhs in
+                switch (lhs.createdAt, rhs.createdAt) {
+                case let (l?, r?):
+                    if l != r { return l < r }
+                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                case (nil, nil):
+                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                }
+            }
+    }
+
     var body: some View {
+        VStack(spacing: 0) {
+            SelectionPanelHeader(title: "Wardrobes") {
+                Picker("", selection: $selectedTab) {
+                    Text("Closet (\(closets.count))")
+                        .tag("Closet")
+                    Text("Wishlist (\(wishlists.count))")
+                        .tag("Wishlist")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            Group {
+                if selectedTab == "Closet" {
+                    wardrobePage(wardrobes: closets, emptyNoun: "closets")
+                } else {
+                    wardrobePage(wardrobes: wishlists, emptyNoun: "wishlists")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func wardrobePage(wardrobes: [VisibleWardrobe], emptyNoun: String) -> some View {
         List {
             if wardrobes.isEmpty {
-                Text("No wardrobes available")
+                Text("No \(emptyNoun) yet")
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .listRowInsets(EdgeInsets(top: 12, leading: 20, bottom: 12, trailing: 20))
             } else {
                 ForEach(wardrobes) { wardrobe in
                     Button {
@@ -409,33 +488,23 @@ private struct RedressWardrobeSelectionView: View {
                     } label: {
                         HStack {
                             Text(wardrobe.name)
+                                .fontWeight(selectedWardrobe?.id == wardrobe.id ? .bold : .regular)
                                 .foregroundStyle(.primary)
-                            Spacer()
+                            Spacer(minLength: 0)
                             if selectedWardrobe?.id == wardrobe.id {
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(.blue)
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                 }
             }
         }
         .listStyle(.plain)
-        .navigationTitle("Select Wardrobe")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
-                Button {
-                    dismiss()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                        Text("Back")
-                    }
-                }
-            }
-        }
     }
 }
 

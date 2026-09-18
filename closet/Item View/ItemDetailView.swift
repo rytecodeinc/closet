@@ -908,11 +908,16 @@ struct ItemDetailView: View {
         } message: {
             Text("This item will be removed from your wishlist and added to your closet.")
         }
-        .sheet(isPresented: $showPairItemSelection) {
+        .sheet(isPresented: $showPairItemSelection, onDismiss: handleViewAllPairsSheetDismissed) {
             PairItemSelectionView(
                 item: item,
                 pairSourceSegment: $pairSelectionInitialSegment,
-                onPairSuccess: { showPairItemSelection = false }
+                onPairSuccess: { showPairItemSelection = false },
+                onSelectPairedItem: { selected in
+                    pendingPairedItemForNavigation = selected
+                    showPairItemSelection = false
+                },
+                initialSheetTab: pairedItems.isEmpty ? .wardrobe : .paired
             )
             .id(item.objectID)
         }
@@ -1286,7 +1291,7 @@ struct ItemDetailView: View {
 
     private func heroImagePlaceholder(for type: ImageType) -> some View {
         Rectangle()
-            .fill(Color.gray.opacity(0.2))
+            .fill(Color(.secondarySystemBackground))
             .frame(width: screenWidth, height: screenWidth)
             .overlay {
                 VStack(spacing: 10) {
@@ -1467,7 +1472,7 @@ struct ItemDetailView: View {
             } else {
                 // Placeholder with text
                 Rectangle()
-                    .fill(Color.gray.opacity(0.2))
+                    .fill(Color(.secondarySystemBackground))
                     .frame(width: size, height: size)
                     .overlay(
                         VStack(spacing: 4) {
@@ -1663,12 +1668,62 @@ struct ItemDetailView: View {
                 label: entry.label,
                 date: entry.date,
                 caption: entry.caption,
-                eventName: entry.eventName
+                eventName: entry.eventName,
+                dateSelection: addedDateBinding(for: entry)
             )
         }
     }
 
-    private func historyDateRow(label: String, date: Date, caption: String? = nil, eventName: String? = nil) -> some View {
+    private func addedDateBinding(for entry: ItemHistoryEntry) -> Binding<Date>? {
+        guard !isReadOnly else { return nil }
+        switch entry.id {
+        case "wishlist":
+            return Binding(
+                get: { displayWishedDate ?? entry.date },
+                set: { persistAddedDate($0, field: .wishedAt) }
+            )
+        case "closet":
+            return Binding(
+                get: { displayPurchasedDate ?? entry.date },
+                set: { persistAddedDate($0, field: .purchasedAt) }
+            )
+        default:
+            return nil
+        }
+    }
+
+    private enum ItemAddedDateField {
+        case wishedAt
+        case purchasedAt
+    }
+
+    private func persistAddedDate(_ date: Date, field: ItemAddedDateField) {
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: date)
+        switch field {
+        case .wishedAt:
+            if let existing = item.wishedAt, calendar.isDate(existing, inSameDayAs: day) { return }
+            item.wishedAt = day
+        case .purchasedAt:
+            if let existing = item.purchasedAt, calendar.isDate(existing, inSameDayAs: day) { return }
+            item.purchasedAt = day
+        }
+        setUpdatedAt(item)
+        do {
+            try viewContext.save()
+            SyncService.shared.syncItemIfNeeded(item)
+        } catch {
+            print("Failed to save item added date: \(error.localizedDescription)")
+        }
+    }
+
+    private func historyDateRow(
+        label: String,
+        date: Date,
+        caption: String? = nil,
+        eventName: String? = nil,
+        dateSelection: Binding<Date>? = nil
+    ) -> some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 historyRowLabel(label: label, eventName: eventName)
@@ -1681,10 +1736,46 @@ struct ItemDetailView: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            Text(date, style: .date)
+            if let dateSelection {
+                textStyleDatePicker(label: label, selection: dateSelection)
+            } else {
+                Text(historyDateText(date))
+                    .foregroundColor(.gray)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+
+    private static let historyDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d, yyyy"
+        return formatter
+    }()
+
+    private func historyDateText(_ date: Date) -> String {
+        Self.historyDateFormatter.string(from: date)
+    }
+
+    private func textStyleDatePicker(label: String, selection: Binding<Date>) -> some View {
+        let upperBound = max(Date(), selection.wrappedValue)
+        return ZStack(alignment: .trailing) {
+            Text(historyDateText(selection.wrappedValue))
                 .foregroundColor(.gray)
                 .fixedSize(horizontal: true, vertical: false)
+
+            DatePicker(
+                label,
+                selection: selection,
+                in: Date.distantPast...upperBound,
+                displayedComponents: .date
+            )
+            .labelsHidden()
+            .datePickerStyle(.compact)
+            .opacity(0.02)
+            .scaleEffect(x: 1.6, y: 1.2, anchor: .trailing)
         }
+        .frame(minHeight: 28, alignment: .trailing)
+        .accessibilityLabel("\(label), \(historyDateText(selection.wrappedValue))")
     }
 
     @ViewBuilder

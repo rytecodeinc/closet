@@ -110,7 +110,7 @@ struct WardrobeListView: View {
             }
         }
         .listStyle(.plain)
-        .navigationTitle("Select Wardrobes")
+        .navigationTitle("Wardrobes")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             fetchWardrobes()
