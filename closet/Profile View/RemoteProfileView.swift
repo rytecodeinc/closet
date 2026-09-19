@@ -17,6 +17,9 @@ struct RemoteProfileView: View {
     var navigationPath: Binding<NavigationPath>? = nil
     private let profileCollapsingHeader: AnyView
     private let profileStickyPrefix: AnyView
+    /// Other-user WARDROBE/CALENDAR — when CALENDAR, nested scroll keeps header and swaps under-tab content.
+    private let profileSectionContentTab: Binding<String>?
+    private let profileCalendarPage: AnyView?
 
     @Environment(\.appCapabilities) private var appCapabilities
     @EnvironmentObject private var supabaseService: SupabaseService
@@ -118,7 +121,9 @@ struct RemoteProfileView: View {
         tabBarHideState: TabBarHideState? = nil,
         navigationPath: Binding<NavigationPath>? = nil,
         @ViewBuilder profileCollapsingHeader: () -> some View = { EmptyView() },
-        @ViewBuilder profileStickyPrefix: () -> some View = { EmptyView() }
+        @ViewBuilder profileStickyPrefix: () -> some View = { EmptyView() },
+        profileSectionContentTab: Binding<String>? = nil,
+        @ViewBuilder profileCalendarPage: () -> some View = { EmptyView() }
     ) {
         self.ownerUserId = ownerUserId
         self.wardrobe = wardrobe
@@ -129,6 +134,9 @@ struct RemoteProfileView: View {
         self.navigationPath = navigationPath
         self.profileCollapsingHeader = AnyView(profileCollapsingHeader())
         self.profileStickyPrefix = AnyView(profileStickyPrefix())
+        self.profileSectionContentTab = profileSectionContentTab
+        let calendarPage = AnyView(profileCalendarPage())
+        self.profileCalendarPage = profileSectionContentTab == nil ? nil : calendarPage
     }
 
     private func openRemoteItem(_ item: VisibleWardrobeItem) {
@@ -158,26 +166,49 @@ struct RemoteProfileView: View {
     }
 
     var body: some View {
+        let showsCalendar = profileSectionContentTab?.wrappedValue == "CALENDAR"
         // Match own Profile: UIKit nested scroll (collapsing header, sticky chrome,
         // paged Items/Outfits with independent scroll + UIRefreshControl).
+        // CALENDAR keeps the same header host and only swaps sticky + pager content.
         ProfileNestedScrollContainer(
             selectedTab: $preferredTab,
             header: profileCollapsingHeader,
-            sticky: stickyChrome,
-            itemsPage: itemsTab,
-            outfitsPage: outfitsTab,
+            sticky: Group {
+                if showsCalendar {
+                    Color.clear.frame(height: 0).accessibilityHidden(true)
+                } else {
+                    stickyChrome
+                }
+            },
+            itemsPage: Group {
+                if showsCalendar, let profileCalendarPage {
+                    profileCalendarPage
+                } else {
+                    itemsTab
+                }
+            },
+            outfitsPage: Group {
+                if showsCalendar {
+                    Color.clear.accessibilityHidden(true)
+                } else {
+                    outfitsTab
+                }
+            },
             onRefresh: {
                 await loadGridData(forceRefresh: true)
             },
             snapsHeaderCollapse: true,
-            searchSessionActive: isActionBarSearchActive
+            searchSessionActive: isActionBarSearchActive && !showsCalendar,
+            isPagingEnabled: !showsCalendar
         )
         .ignoresSafeArea(.keyboard)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: "\(wardrobe.id.uuidString)-\(refreshToken.uuidString)") {
             isRedressFilterActive = false
             isLikesFilterActive = false
-            await loadGridData(forceRefresh: true)
+            // Paint any cached grid immediately so wardrobe switches aren't blank spinners.
+            hydrateGridFromCacheIfNeeded()
+            await loadGridData(forceRefresh: false)
         }
         .onAppear {
             tabBarHideState?.shouldHideTabBar = true
@@ -472,27 +503,33 @@ struct RemoteProfileView: View {
     }
 
     private func hydrateGridFromCacheIfNeeded() {
-        guard items.isEmpty, outfits.isEmpty else { return }
-        if let cachedItems = supabaseService.cachedWardrobeGridItems(
+        if items.isEmpty,
+           let cachedItems = supabaseService.cachedWardrobeGridItems(
             userId: ownerUserId,
             wardrobeId: wardrobe.id
-        ) {
+           ) {
             items = cachedItems
         }
-        if let cachedOutfits = supabaseService.cachedWardrobeGridOutfits(
+        if outfits.isEmpty,
+           let cachedOutfits = supabaseService.cachedWardrobeGridOutfits(
             userId: ownerUserId,
             wardrobeId: wardrobe.id
-        ) {
+           ) {
             outfits = cachedOutfits
         }
     }
 
     private func loadGridData(forceRefresh: Bool) async {
-        let hasCachedGrid = !forceRefresh && supabaseService.hasCachedWardrobeGrid(
+        hydrateGridFromCacheIfNeeded()
+
+        let hasCachedGrid = supabaseService.hasCachedWardrobeGrid(
             userId: ownerUserId,
             wardrobeId: wardrobe.id
         )
-        if !hasCachedGrid {
+        // Only block the UI when we have nothing to show. Cached wardrobes (including
+        // empty ones) stay visible while a quiet refresh runs.
+        let shouldShowSpinner = !hasCachedGrid && items.isEmpty && outfits.isEmpty
+        if shouldShowSpinner {
             loadError = nil
             isLoadingItems = true
             isLoadingOutfits = true
@@ -752,18 +789,15 @@ private struct RemoteProfileOutfitCell: View {
 
     var body: some View {
         GeometryReader { geo in
-            ZStack(alignment: .bottomTrailing) {
+            ZStack(alignment: .topLeading) {
                 RemoteURLImage(
                     url: outfit.collageImageURL,
                     failureSystemImage: "photo"
                 )
 
                 if let profile = outfit.suggesterProfile {
-                    RedressSuggesterAvatarBadge(
-                        profile: profile,
-                        size: geo.size.width * 0.28
-                    )
-                    .padding(6)
+                    RedressSuggesterAvatarBadge(profile: profile)
+                        .padding(6)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.width)
@@ -797,6 +831,12 @@ private struct RemotePendingRedressOutfitCell: View {
                     }
                 } else {
                     Image(systemName: "photo").foregroundStyle(.secondary)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if let profile = suggestion.suggesterProfile {
+                    RedressSuggesterAvatarBadge(profile: profile)
+                        .padding(6)
                 }
             }
             .clipped()

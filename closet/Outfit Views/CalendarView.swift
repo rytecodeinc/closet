@@ -64,6 +64,7 @@ struct CalendarView: View {
     /// Set while dismissing the day drawer; applied as a calendar-stack push in sheet `onDismiss`.
     @State private var pendingEventDetailURI: String?
     @State private var pendingCreateEventDate: Date?
+    @State private var pendingCreateOotdDate: Date?
     @State private var navigationPath = NavigationPath()
     @StateObject private var locationDraft = EventLocationDraft()
     @StateObject private var itemsSelectionDraft = EventItemsSelectionDraft()
@@ -160,14 +161,9 @@ struct CalendarView: View {
 
                             Menu {
                                 Button {
-                                    navigationPath.append(
-                                        CalendarRoute.createOotd(
-                                            id: UUID(),
-                                            initialDate: selectedDate ?? Date()
-                                        )
-                                    )
+                                    quickAddCalendarOotd(for: selectedDate ?? Date())
                                 } label: {
-                                    Label("Outfit of the Day", systemImage: "hanger")
+                                    Label("Add OOTD", systemImage: "hanger")
                                 }
                                 Button {
                                     locationDraft.reset()
@@ -178,7 +174,7 @@ struct CalendarView: View {
                                         )
                                     )
                                 } label: {
-                                    Label("Event", systemImage: "calendar")
+                                    Label("Add Event", systemImage: "calendar")
                                 }
                             } label: {
                                 Image(systemName: "plus")
@@ -218,6 +214,9 @@ struct CalendarView: View {
         .task(id: authSession.userId) {
             fetchEvents()
         }
+        .onAppear {
+            fetchEvents()
+        }
         .sheet(isPresented: $showingEventDrawer, onDismiss: {
             fetchEvents()
             // Dismiss-then-push: only after the drawer sheet is fully gone.
@@ -235,6 +234,13 @@ struct CalendarView: View {
                     navigationPath.append(
                         CalendarRoute.createEvent(id: UUID(), initialDate: createDate)
                     )
+                }
+                return
+            }
+            if let createDate = pendingCreateOotdDate {
+                pendingCreateOotdDate = nil
+                DispatchQueue.main.async {
+                    quickAddCalendarOotd(for: createDate)
                 }
             }
         }) {
@@ -256,6 +262,10 @@ struct CalendarView: View {
                         },
                         onCreateEvent: {
                             pendingCreateEventDate = selectedDate
+                            showingEventDrawer = false
+                        },
+                        onCreateOotd: {
+                            pendingCreateOotdDate = selectedDate
                             showingEventDrawer = false
                         }
                     )
@@ -369,12 +379,35 @@ struct CalendarView: View {
             LocationSearchView()
                 .environmentObject(locationDraft)
         case .items(let uriString):
-            if let event = managedEvent(forURI: uriString) {
-                EventIndividualItemSelection(event: event, navigationPath: $navigationPath)
-                    .environment(\.managedObjectContext, viewContext)
-                    .id(event.objectID)
+            let moc = wardrobeSelectionContext
+            if let event = managedEvent(forURI: uriString, in: moc) {
+                EventIndividualItemSelection(
+                    event: event,
+                    navigationPath: $navigationPath,
+                    deleteEmptyOotdDraftOnDismiss: event.isOutfitOfTheDay
+                        && !event.isTripLinkedDayOOTD
+                        && !EventTripDayWardrobe.hasWardrobeContent(event),
+                    persistsChangesToStore: itemsSelectionDraft.persistsWardrobeSelectionToStore
+                )
+                .environment(\.managedObjectContext, moc)
+                .id(event.objectID)
             } else {
                 Text("Event unavailable")
+            }
+        case .optionItems(let eventURI, let optionURI):
+            let moc = wardrobeSelectionContext
+            if let event = managedEvent(forURI: eventURI, in: moc),
+               let option = managedWardrobeOption(forURI: optionURI, in: moc) {
+                EventIndividualItemSelection(
+                    event: event,
+                    navigationPath: $navigationPath,
+                    wardrobeOption: option,
+                    persistsChangesToStore: itemsSelectionDraft.persistsWardrobeSelectionToStore
+                )
+                .environment(\.managedObjectContext, moc)
+                .id(option.objectID)
+            } else {
+                Text("Option unavailable")
             }
         case .itemsFilter:
             ItemFilterView(
@@ -524,7 +557,7 @@ struct CalendarView: View {
         let isCurrentMonth = calendar.isDate(date, equalTo: displayedMonth, toGranularity: .month)
         let isSelected = selectedDate != nil && calendar.isDate(date, inSameDayAs: selectedDate!)
         let isToday = calendar.isDateInToday(date)
-        let ootdImage = gridWardrobeThumbnail(for: date)
+        let wardrobeThumbs = gridWardrobeThumbnails(for: date)
 
         return VStack(spacing: 0) {
             dayNumberView(
@@ -542,13 +575,14 @@ struct CalendarView: View {
                 Color.clear.frame(height: eventBarsHeight)
             }
 
-            if let ootdImage, ootdSide > 8 {
-                Image(uiImage: ootdImage)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: ootdSide, height: ootdSide)
-                    .clipped()
-                    .accessibilityHidden(true)
+            if !wardrobeThumbs.isEmpty, ootdSide > 8 {
+                EventSelectedItemsDisplayArea(
+                    thumbnails: wardrobeThumbs,
+                    fillsEdgeToEdge: true
+                )
+                .frame(width: ootdSide, height: ootdSide)
+                .clipped()
+                .accessibilityHidden(true)
             }
 
             Spacer(minLength: 0)
@@ -567,27 +601,34 @@ struct CalendarView: View {
     }
 
     /// Wardrobe square for the grid — controlled by the eye-menu display mode.
+    /// Prefer an OOTD/event that actually has wardrobe content so an empty OOTD
+    /// does not hide items/outfits on a regular event for the same day.
     private func gridWardrobeEvent(for date: Date) -> Event? {
         let mode = calendarGridDisplayMode
-        if mode.showsOOTDWardrobe, let ootd = outfitOfTheDayEvent(for: date) {
+        let ootd = mode.showsOOTDWardrobe ? outfitOfTheDayEvent(for: date) : nil
+        let eventWardrobe = mode.showsEventWardrobe ? nonOotdEventWardrobeEvent(for: date) : nil
+
+        if let ootd, EventTripDayWardrobe.hasWardrobeContent(ootd) {
             return ootd
         }
-        if mode.showsEventWardrobe {
-            return nonOotdEventWardrobeEvent(for: date)
+        if let eventWardrobe {
+            return eventWardrobe
         }
-        return nil
+        return ootd
     }
 
-    private func gridWardrobeThumbnail(for date: Date) -> UIImage? {
-        guard let event = gridWardrobeEvent(for: date) else { return nil }
+    private func gridWardrobeThumbnails(for date: Date) -> [EventSelectedThumbnail] {
+        guard let event = gridWardrobeEvent(for: date) else { return [] }
         if event.spansMultipleCalendarDays {
-            return event.wardrobeThumbnailImage(for: date, in: viewContext)
+            return event.wardrobeThumbnails(for: date, in: viewContext)
         }
         if event.isTripLinkedDayOOTD, let parentId = event.tripParentEventId,
            let parent = events.first(where: { $0.id == parentId }) {
-            return parent.wardrobeThumbnailImage(for: date, in: viewContext) ?? event.calendarThumbnailImage
+            let parentThumbs = parent.wardrobeThumbnails(for: date, in: viewContext)
+            if !parentThumbs.isEmpty { return parentThumbs }
+            return EventTripDayWardrobe.thumbnails(for: event)
         }
-        return event.calendarThumbnailImage
+        return EventTripDayWardrobe.thumbnails(for: event)
     }
 
     /// Non-OOTD events with items/outfits on this day (includes multi-day trip parents with per-day wardrobe).
@@ -596,7 +637,7 @@ struct CalendarView: View {
             guard !event.isOutfitOfTheDay else { return false }
             guard eventOccupies(date, event: event) else { return false }
             if event.spansMultipleCalendarDays {
-                return event.wardrobeThumbnailImage(for: date, in: viewContext) != nil
+                return !event.wardrobeThumbnails(for: date, in: viewContext).isEmpty
             }
             return EventTripDayWardrobe.hasWardrobeContent(event)
         }
@@ -857,20 +898,70 @@ struct CalendarView: View {
         return formatter.string(from: date)
     }
 
+    private var wardrobeSelectionContext: NSManagedObjectContext {
+        itemsSelectionDraft.eventAddEditingContext ?? viewContext
+    }
+
+    /// Profile-calendar OOTD add: persist a private draft, then open the closet picker.
+    /// Cancel with no wardrobe content deletes the empty draft.
+    private func quickAddCalendarOotd(for date: Date) {
+        let day = Calendar.current.startOfDay(for: date)
+        let event = Event(context: viewContext)
+        event.id = UUID()
+        event.userId = authSession.userId?.uuidString
+        event.eventVisibility = .private
+        event.startDate = day
+        event.endDate = day
+        event.date = day
+        event.name = Event.ootdDisplayName
+        event.theme = Event.ootdThemeMarker
+        event.timestamp = Date()
+        setCreatedAndUpdatedAt(event)
+
+        do {
+            try viewContext.obtainPermanentIDs(for: [event])
+            try viewContext.save()
+        } catch {
+            print("⚠️ Failed to create OOTD draft: \(error.localizedDescription)")
+            return
+        }
+
+        navigationPath.append(
+            CalendarRoute.items(event.objectID.uriRepresentation().absoluteString)
+        )
+    }
+
     private func managedEvent(forURI uriString: String) -> Event? {
+        managedEvent(forURI: uriString, in: viewContext)
+    }
+
+    private func managedEvent(forURI uriString: String, in context: NSManagedObjectContext) -> Event? {
         guard let url = URL(string: uriString),
-              let objectID = viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url),
-              let event = try? viewContext.existingObject(with: objectID) as? Event,
+              let objectID = context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url),
+              let event = try? context.existingObject(with: objectID) as? Event,
               event.isSoftDeleted != true else {
             return nil
         }
         return event
     }
 
+    private func managedWardrobeOption(forURI uriString: String, in context: NSManagedObjectContext) -> EventWardrobeOption? {
+        guard let url = URL(string: uriString),
+              let objectID = context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url),
+              let option = try? context.existingObject(with: objectID) as? EventWardrobeOption,
+              option.isSoftDeleted != true else {
+            return nil
+        }
+        return option
+    }
+
     
     private func fetchEvents() {
+        viewContext.processPendingChanges()
         let request = NSFetchRequest<Event>(entityName: "Event")
         request.sortDescriptors = [NSSortDescriptor(keyPath: \Event.createdAt, ascending: false)]
+        // Ensure wardrobe relationships are available for calendar thumbnails immediately after edits.
+        request.relationshipKeyPathsForPrefetching = ["items", "outfits", "items.photos"]
         let notDeleted = NSPredicate(format: "isSoftDeleted != YES OR isSoftDeleted == nil")
         if let uid = authSession.userId?.uuidString {
             request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
@@ -885,6 +976,9 @@ struct CalendarView: View {
         }
         do {
             let results = try viewContext.fetch(request)
+            for event in results {
+                viewContext.refresh(event, mergeChanges: true)
+            }
             DispatchQueue.main.async { self.events = results }
         } catch {
             print("Failed to fetch events: \(error)")

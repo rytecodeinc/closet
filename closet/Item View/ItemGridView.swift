@@ -37,6 +37,10 @@ struct ItemGridView: View {
     private let profileCollapsingHeader: AnyView
     /// Profile rows pinned with the picker (e.g. wardrobe bar).
     private let profileStickyPrefix: AnyView
+    /// Own-profile WARDROBE/CALENDAR section tab — when CALENDAR, nested scroll keeps header and swaps under-tab content.
+    private let profileSectionContentTab: Binding<String>?
+    /// Own-profile calendar body hosted in the same nested scroll as the wardrobe grid.
+    private let profileCalendarPage: AnyView?
     /// When set (Profile), parent owns filter-bar visibility.
     private let externalTabActionsBarVisible: Binding<Bool>?
     
@@ -60,7 +64,7 @@ struct ItemGridView: View {
     /// Closet append `ItemGridFilterRoute.packing` on the tab path.
     var onOpenPacking: (() -> Void)?
     /// Profile append `ProfileRoute.pendingRedress` on the tab path.
-    var onOpenPendingRedress: ((PendingRedressNavigationDestination) -> Void)?
+    var onOpenPendingRedress: ((RedressDetailDestination) -> Void)?
     /// Profile tab owns `ProfileRoute.readOnlyItem` — grid only requests a path append.
     var onOpenProfileReadOnlyItem: ((ProfileReadOnlyItemDestination) -> Void)?
     /// Tab-bar hide flag shared with `ItemFilterView` (destination is on the parent stack).
@@ -84,12 +88,14 @@ struct ItemGridView: View {
         onOpenItemDetail: ((String) -> Void)? = nil,
         onOpenOutfitDetail: ((String) -> Void)? = nil,
         onOpenPacking: (() -> Void)? = nil,
-        onOpenPendingRedress: ((PendingRedressNavigationDestination) -> Void)? = nil,
+        onOpenPendingRedress: ((RedressDetailDestination) -> Void)? = nil,
         onOpenProfileReadOnlyItem: ((ProfileReadOnlyItemDestination) -> Void)? = nil,
         tabBarHideState: TabBarHideState,
         queueCoordinator: ImageQueueCoordinator,
         @ViewBuilder profileCollapsingHeader: () -> some View = { EmptyView() },
-        @ViewBuilder profileStickyPrefix: () -> some View = { EmptyView() }
+        @ViewBuilder profileStickyPrefix: () -> some View = { EmptyView() },
+        profileSectionContentTab: Binding<String>? = nil,
+        @ViewBuilder profileCalendarPage: () -> some View = { EmptyView() }
     ) {
         self.filterModel = filterModel
         self.outfitFilterModel = outfitFilterModel
@@ -114,6 +120,10 @@ struct ItemGridView: View {
         self.externalTabActionsBarVisible = isTabActionsBarVisible
         self.profileCollapsingHeader = AnyView(profileCollapsingHeader())
         self.profileStickyPrefix = AnyView(profileStickyPrefix())
+        self.profileSectionContentTab = profileSectionContentTab
+        let calendarPage = AnyView(profileCalendarPage())
+        // Avoid hosting an empty calendar page when the parent didn't supply one.
+        self.profileCalendarPage = profileSectionContentTab == nil ? nil : calendarPage
         self._internalTabActionsBarVisible = State(
             initialValue: isTabActionsBarVisible?.wrappedValue ?? true
         )
@@ -139,7 +149,7 @@ struct ItemGridView: View {
     @State private var pendingRedressOutfitIds: Set<UUID> = []
     @State private var profilePendingSuggestions: [VisibleOutfitSuggestion] = []
     @State private var isRedressFilterActive = false
-    @State private var selectedPendingRedress: PendingRedressNavigationDestination?
+    @State private var selectedPendingRedress: RedressDetailDestination?
     
     // Selection mode state
     @State private var selectedItemURIForNavigation: String?
@@ -262,6 +272,7 @@ struct ItemGridView: View {
         key += outfitFilterModel.selectedCategory?.name ?? ""
         key += outfitFilterModel.selectedTags.map { $0.objectID.uriRepresentation().absoluteString }.sorted().joined(separator: ",")
         key += outfitFilterModel.filterTagsNotSet ? "tagsNotSet" : ""
+        key += outfitFilterModel.selectedSeasons.sorted().joined(separator: ",")
         key += outfitFilterModel.favoritesOnly ? "favoritesOnly" : "allOutfits"
         key += outfitFilterModel.sortOrder.sortAscending ? "sortAsc" : "sortDesc"
         key += outfitFilterModel.trimmedSearchQuery
@@ -395,8 +406,8 @@ struct ItemGridView: View {
         .onAppear { packingNavigation = nil }
     }
 
-    private func pendingRedressDestination(_ destination: PendingRedressNavigationDestination) -> some View {
-        PendingOutfitDetailView(
+    private func pendingRedressDestination(_ destination: RedressDetailDestination) -> some View {
+        RedressDetailView(
             recipientUserId: destination.recipientUserId,
             wardrobeId: destination.wardrobeId,
             suggestionSummary: destination.suggestionSummary,
@@ -487,17 +498,38 @@ struct ItemGridView: View {
 
     /// Profile: UIKit nested scroll — collapsing header, sticky chrome, paged tabs with
     /// independent UIScrollViews (Instagram-style coordination).
+    /// Own-profile CALENDAR keeps the same header host and only swaps sticky + pager content.
     private var profileUnifiedScrollContent: some View {
-        ProfileNestedScrollContainer(
+        let showsCalendar = profileSectionContentTab?.wrappedValue == "CALENDAR"
+        return ProfileNestedScrollContainer(
             selectedTab: $selectedTab,
             header: profileCollapsingHeader,
-            sticky: profileStickyChrome,
-            itemsPage: itemsTab,
-            outfitsPage: outfitsTab,
+            sticky: Group {
+                if showsCalendar {
+                    Color.clear.frame(height: 0).accessibilityHidden(true)
+                } else {
+                    profileStickyChrome
+                }
+            },
+            itemsPage: Group {
+                if showsCalendar, let profileCalendarPage {
+                    profileCalendarPage
+                } else {
+                    itemsTab
+                }
+            },
+            outfitsPage: Group {
+                if showsCalendar {
+                    Color.clear.accessibilityHidden(true)
+                } else {
+                    outfitsTab
+                }
+            },
             onRefresh: {
                 await refreshProfileItemsAndOutfits()
             },
-            snapsHeaderCollapse: true
+            snapsHeaderCollapse: true,
+            isPagingEnabled: !showsCalendar
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1449,6 +1481,7 @@ struct ItemGridView: View {
         if outfitFilterModel.selectedCategory != nil
             || !outfitFilterModel.selectedTags.isEmpty
             || outfitFilterModel.filterTagsNotSet
+            || !outfitFilterModel.selectedSeasons.isEmpty
             || outfitFilterModel.favoritesOnly {
             return []
         }
@@ -3374,7 +3407,7 @@ struct ItemGridView: View {
         guard let recipientUserId = authSession.userId,
               let wardrobeId = selectedWardrobe.id else { return }
 
-        let destination = PendingRedressNavigationDestination(
+        let destination = RedressDetailDestination(
             recipientUserId: recipientUserId,
             wardrobeId: wardrobeId,
             suggestionSummary: suggestion.asGridOutfit(),
@@ -3463,16 +3496,10 @@ private struct ProfilePendingRedressOutfitCell: View {
                     Image(systemName: "photo").foregroundStyle(.secondary)
                 }
             }
-            .overlay(alignment: .bottomTrailing) {
+            .overlay(alignment: .topLeading) {
                 if let profile = suggestion.suggesterProfile {
-                    GeometryReader { geo in
-                        RedressSuggesterAvatarBadge(
-                            profile: profile,
-                            size: max(22, geo.size.width * 0.28)
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    RedressSuggesterAvatarBadge(profile: profile)
                         .padding(6)
-                    }
                 }
             }
             .clipped()

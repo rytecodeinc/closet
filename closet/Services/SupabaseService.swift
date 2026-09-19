@@ -118,8 +118,8 @@ struct EventParticipantRecord: Decodable, Identifiable {
     }
 }
 
-/// Pending invite preview from `get_event_invite_preview`.
-struct EventInvitePreview: Decodable {
+/// Pending invite preview from `get_event_invite_preview` / `get_my_pending_event_invites`.
+struct EventInvitePreview: Decodable, Identifiable {
     let eventId: UUID
     let name: String?
     let theme: String?
@@ -138,6 +138,8 @@ struct EventInvitePreview: Decodable {
     let hostAvatarUrl: String?
     let participantStatus: String
     let invitedBy: UUID?
+
+    var id: UUID { eventId }
 
     enum CodingKeys: String, CodingKey {
         case eventId = "event_id"
@@ -193,7 +195,9 @@ struct EventInviteWardrobeEntry: Decodable, Identifiable {
     }
 
     var imageURL: URL? {
-        guard let imageUrl, let url = URL(string: imageUrl) else { return nil }
+        guard let raw = imageUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw) else { return nil }
         return url
     }
 }
@@ -450,6 +454,7 @@ class SupabaseService: ObservableObject {
         self.hasLoadedSession = false  // Reset to allow re-initialization on next login
         self.hasLoadedFriendCountCache = false
         clearVisibleProfileCaches()
+        ProfileAvatarImageCache.clearAll()
         
         // Clear UserProfile data from Core Data for this user
         if let userId = userId {
@@ -948,9 +953,26 @@ class SupabaseService: ObservableObject {
         let imageURL: String
         let transformationJSON: String
         let itemIds: [UUID]
+        var eventId: UUID? = nil
+        var proposedDate: String? = nil
+        var targetKind: RedressTargetKind = .none
     }
 
     static let recipientDuplicateOutfitErrorMessage = "Recipient already has an outfit with these items"
+
+    /// Upcoming public/friends events (+ synthetic OOTD) the viewer may attach to a Redress.
+    func fetchRedressTargetEvents(recipientId: UUID) async throws -> [RedressTargetEvent] {
+        try requireCloudSyncEnabled()
+        guard currentUser != nil else {
+            throw NSError(domain: "SupabaseService", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "No authenticated user"])
+        }
+        let response = try await client.rpc(
+            "get_redress_target_events",
+            params: ["p_recipient_id": recipientId.uuidString]
+        ).execute()
+        return try Self.supabaseTimestamptzDecoder().decode([RedressTargetEvent].self, from: response.data)
+    }
 
     /// Returns a matching recipient outfit when the proposed item set already exists in their wardrobe.
     func findRecipientDuplicateOutfit(recipientId: UUID, itemIds: [UUID]) async throws -> RecipientDuplicateOutfit? {
@@ -992,7 +1014,10 @@ class SupabaseService: ObservableObject {
                 "p_proposed_notes": payload.proposedNotes ?? "",
                 "p_image_url": payload.imageURL,
                 "p_transformation_json": payload.transformationJSON,
-                "p_item_ids": itemIdsJSON
+                "p_item_ids": itemIdsJSON,
+                "p_event_id": payload.eventId?.uuidString ?? "",
+                "p_proposed_date": payload.proposedDate ?? "",
+                "p_target_kind": payload.targetKind.rawValue
             ]
         ).execute()
 
@@ -1020,7 +1045,10 @@ class SupabaseService: ObservableObject {
                 "p_proposed_notes": payload.proposedNotes ?? "",
                 "p_image_url": payload.imageURL,
                 "p_transformation_json": payload.transformationJSON,
-                "p_item_ids": itemIdsJSON
+                "p_item_ids": itemIdsJSON,
+                "p_event_id": payload.eventId?.uuidString ?? "",
+                "p_proposed_date": payload.proposedDate ?? "",
+                "p_target_kind": payload.targetKind.rawValue
             ]
         ).execute()
 
@@ -1073,6 +1101,32 @@ class SupabaseService: ObservableObject {
         let suggestions = try JSONDecoder().decode([VisibleOutfitSuggestion].self, from: response.data)
         visibleOutfitSuggestionsCache[key] = suggestions
         return suggestions
+    }
+
+    /// Pending Redress suggestions the signed-in recipient received for one event / OOTD.
+    func fetchRecipientOutfitSuggestionsForEvent(
+        eventId: UUID,
+        forceRefresh: Bool = false
+    ) async throws -> [VisibleOutfitSuggestion] {
+        guard currentUser != nil else {
+            throw NSError(domain: "SupabaseService", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "No authenticated user"])
+        }
+        let key = "recipient-event-\(eventId.uuidString)"
+        if !forceRefresh, let cached = visibleOutfitSuggestionsCache[key] {
+            return cached
+        }
+        let response = try await client.rpc(
+            "get_recipient_outfit_suggestions_for_event",
+            params: ["p_event_id": eventId.uuidString]
+        ).execute()
+        let suggestions = try JSONDecoder().decode([VisibleOutfitSuggestion].self, from: response.data)
+        visibleOutfitSuggestionsCache[key] = suggestions
+        return suggestions
+    }
+
+    func invalidateRecipientOutfitSuggestionsForEventCache(eventId: UUID) {
+        visibleOutfitSuggestionsCache.removeValue(forKey: "recipient-event-\(eventId.uuidString)")
     }
 
     func fetchOutfitSuggestionDetail(
@@ -1152,6 +1206,11 @@ class SupabaseService: ObservableObject {
             let suggesterDisplayName: String?
             let suggesterAvatarUrl: String?
             let createdAt: Date?
+            let eventId: UUID?
+            let proposedDate: Date?
+            let targetKind: String?
+            let eventName: String?
+            let eventHasWearingWardrobe: Bool?
 
             enum CodingKeys: String, CodingKey {
                 case suggestionId = "suggestion_id"
@@ -1161,6 +1220,11 @@ class SupabaseService: ObservableObject {
                 case suggesterDisplayName = "suggester_display_name"
                 case suggesterAvatarUrl = "suggester_avatar_url"
                 case createdAt = "created_at"
+                case eventId = "event_id"
+                case proposedDate = "proposed_date"
+                case targetKind = "target_kind"
+                case eventName = "event_name"
+                case eventHasWearingWardrobe = "event_has_wearing_wardrobe"
             }
         }
 
@@ -1180,7 +1244,12 @@ class SupabaseService: ObservableObject {
                 suggesterUsername: row.suggesterUsername,
                 suggesterDisplayName: row.suggesterDisplayName,
                 suggesterAvatarUrl: row.suggesterAvatarUrl,
-                suggestedAt: row.createdAt
+                suggestedAt: row.createdAt,
+                eventId: row.eventId,
+                proposedDate: row.proposedDate,
+                targetKind: row.targetKind,
+                eventName: row.eventName,
+                eventHasWearingWardrobe: row.eventHasWearingWardrobe ?? false
             )
         } catch {
             return nil
@@ -1387,6 +1456,16 @@ class SupabaseService: ObservableObject {
                 return date
             }
 
+            // Postgres `date` columns often serialize as `yyyy-MM-dd`.
+            let dayFormatter = DateFormatter()
+            dayFormatter.calendar = Calendar(identifier: .gregorian)
+            dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+            dayFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+            dayFormatter.dateFormat = "yyyy-MM-dd"
+            if let date = dayFormatter.date(from: string) {
+                return date
+            }
+
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid date: \(string)")
         }
         return decoder
@@ -1548,17 +1627,25 @@ class SupabaseService: ObservableObject {
     }
 
     /// Recipient accepts or declines a pending Redress outfit suggestion.
-    func respondToOutfitSuggestion(suggestionId: UUID, accept: Bool) async throws {
+    func respondToOutfitSuggestion(
+        suggestionId: UUID,
+        accept: Bool,
+        outcome: RedressAcceptOutcome? = nil
+    ) async throws {
         guard currentUser != nil else {
             throw NSError(domain: "SupabaseService", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "No authenticated user"])
         }
+        var params: [String: String] = [
+            "p_suggestion_id": suggestionId.uuidString,
+            "p_accept": accept ? "true" : "false"
+        ]
+        if let outcome {
+            params["p_outcome"] = outcome.rawValue
+        }
         _ = try await client.rpc(
             "respond_to_outfit_suggestion",
-            params: [
-                "p_suggestion_id": suggestionId.uuidString,
-                "p_accept": accept ? "true" : "false"
-            ]
+            params: params
         ).execute()
         if let userId = currentUser?.id {
             invalidateWardrobeGridOutfitsCache(forUserId: userId)
@@ -1740,6 +1827,16 @@ class SupabaseService: ObservableObject {
         return preview
     }
 
+    /// All pending event invites for the signed-in user.
+    func fetchMyPendingEventInvites() async throws -> [EventInvitePreview] {
+        guard currentUser != nil else {
+            throw NSError(domain: "SupabaseService", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "No authenticated user"])
+        }
+        let response = try await client.rpc("get_my_pending_event_invites").execute()
+        return try supabaseRPCDecoder().decode([EventInvitePreview].self, from: response.data)
+    }
+
     /// Host wardrobe thumbs for invite preview / participants browse.
     func fetchEventInviteWardrobe(eventId: UUID) async throws -> [EventInviteWardrobeEntry] {
         guard currentUser != nil else {
@@ -1833,6 +1930,8 @@ class SupabaseService: ObservableObject {
             .eq("friend_user_id", value: toUserId.uuidString)
             .eq("status", value: "pending")
             .execute()
+
+        invalidateFriendshipCaches(affecting: toUserId)
     }
     
     /// Fetches all friendship rows involving the current user (either side).
@@ -2296,9 +2395,9 @@ class SupabaseService: ObservableObject {
             }
         }
 
-        // Fetch from server (display_name + avatar_url + style_tags + username_changed_at)
+        // Fetch from server (display_name + avatar_url + style_tags + username_changed_at + birthday)
         let response = try await client.from("user_profiles")
-            .select("user_id, username, display_name, avatar_url, style_tags, username_changed_at")
+            .select("user_id, username, display_name, avatar_url, style_tags, username_changed_at, birthday")
             .eq("user_id", value: userId.uuidString)
             .execute()
         
@@ -2349,6 +2448,11 @@ class SupabaseService: ObservableObject {
             // Sync display_name if available
             if let displayName = profile.display_name, !displayName.isEmpty {
                 await SyncService.shared.syncDisplayNameToCoreData(displayName)
+            }
+
+            if let birthdayString = profile.birthday,
+               let birthday = ProfileBirthdayFormatting.parseStorageDate(birthdayString) {
+                await SyncService.shared.syncBirthdayToCoreData(birthday)
             }
 
             // Only apply a server avatar URL when present — do not clear a locally stored URL
@@ -2670,6 +2774,7 @@ private struct SupabaseUserProfile: Codable {
     let display_name: String?
     let avatar_url: String?
     let style_tags: [String]?
+    let birthday: String?
     let username_changed_at: Date?
     let created_at: String?
     let updated_at: String?

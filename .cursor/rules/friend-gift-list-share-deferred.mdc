@@ -1,0 +1,80 @@
+---
+description: Deferred — Add to Friend's Gift List (share + profile gift sheet)
+globs: closet/Services/ShareAddDestinationSheet.swift,AppShareExtension/**/*,closet/Profile View/ProfileView.swift,closet/Profile View/FriendsListView.swift,closet/Profile View/FollowListViews.swift,closet/Wishlist View/WishlistView.swift,closet/Services/SupabaseService.swift,closet/Services/SyncService.swift
+alwaysApply: false
+---
+
+# Deferred: Add to Friend's Gift List
+
+**Status:** Parked. Do **not** implement unless the user asks. Supersedes the thinner “other-user bottom bar Wishlist” note — keep that rule pointing here or remove it once this ships / won’t-do.
+
+## Product name
+
+**Add to Friend's Gift List** — the signed-in user’s gift/ideas list **for a friend**, keyed to that recipient. **Not** that friend’s public wishlist wardrobe.
+
+## Share ingress
+
+1. External share (Safari / share extension) → existing destination chooser (`ShareAddDestinationSheet`).
+2. New choice: **Add to Friend's Gift List** (in addition to Closet / Wishlist).
+3. **Friends only**, **one friend per share**.
+4. Friend picker: open / navigate to the **Friends** sheet for selection (reuse existing friends UI; do not invent a parallel picker).
+5. Duplicate URL for that suggester→recipient: **prompt** that it has already been added (do not silently merge).
+
+## Link / preview preferences (recommendations locked in)
+
+| Case | Preference |
+|------|------------|
+| Preview / LP fails | Save **URL only** + placeholder thumbnail |
+| Remote thumbnail URL dies later | **Refresh on view** (do not persist image blobs) |
+| Affiliate / tracking query params | Prefer **canonicalize / strip** known trackers when saving; keep original URL if unsure |
+| Mobile app deep links (`depop://`, etc.) | Prefer resolving to an **https** product page when available; otherwise save as-is and open cautiously |
+| Image-only share (no URL) | **Require a URL** for this destination — disable / hide the gift-list choice when there is no link |
+| Non-https / exotic schemes / extreme length | Prefer **https** only for v1; reject or warn on non-http(s); cap stored URL length sensibly |
+
+Do **not** store product images in app storage for gift-list rows — title + URL + remote thumbnail URL (refreshed on view) is enough.
+
+## Privacy
+
+Two levels per row: **`private`** | **`shared`**.
+
+- Only the **creating user (suggester)** can change privacy.
+- **`private`**: only suggester; recipient must **never** read these rows (RLS).
+- **`shared`**: recipient can see the item and that it was **from the suggester**.
+- Unfriend / block later: **delete** gift-list entries between those users (both directions as applicable).
+- While `shared`, if friendship ends: **revoke visibility** (same as delete entries policy).
+- If recipient **copies** a shared item into **their own wishlist wardrobe**: **remove** the gift-list row (suggester’s entry goes away).
+
+Suggester may **name** the gift-list item (editable title).
+
+## Profile / UX
+
+- Separate from viewing their public wishlist wardrobe.
+- On other-user profile: **gift icon** opens a **sheet** of the list with a picker for **Private / Shared** (viewer = signed-in user looking at their list for that friend).
+- Recipient-facing surface for items shared **to them**: include when implementing notifications / “suggested for you” (exact chrome TBD at build time; keep separate from wardrobe wishlist).
+
+## Notifications
+
+1. When suggester sets / shares an item as **`shared`** → notify recipient.
+2. When recipient adds that suggested item into **their wishlist** → notify suggester (and remove gift-list row per above).
+
+## Data & sync
+
+- Cloud-backed, multi-device; follow existing Supabase + sync patterns.
+- Suggested shape: `suggester_id`, `recipient_id`, `url`, `title`, `thumbnail_url` (remote), `privacy` (`private` \| `shared`), timestamps; unique constraint or explicit duplicate check on `(suggester_id, recipient_id, url)`.
+- RLS: recipient **cannot** `SELECT` `private` rows; suggester full access to own rows; friendship checks for `shared` visibility.
+- Local Core Data mirror only if needed for offline; source of truth is server for cross-user visibility.
+
+## Out of scope until asked
+
+- Multi-friend fan-out on one share
+- Storing image binaries for gift-list thumbnails
+- Treating this as the friend’s wardrobe wishlist type
+- Implementing share-sheet / gift icon / SQL / sync now
+
+## When revisiting
+
+1. Share destination + Friends sheet selection + duplicate prompt.
+2. SQL/RLS + sync + Core Data (if any).
+3. Profile gift icon sheet (Private / Shared picker).
+4. Notifications for share + wishlist copy.
+5. Remove this rule (and the superseded bottom-bar wishlist deferred note) once shipped or explicitly won’t-do.

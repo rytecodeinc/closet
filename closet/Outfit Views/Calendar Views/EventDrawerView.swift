@@ -8,6 +8,7 @@
 import Foundation
 import SwiftUI
 import CoreData
+import UIKit
 
 // MARK: - Event Drawer View
 struct EventDrawerView: View {
@@ -21,6 +22,8 @@ struct EventDrawerView: View {
     let onSelectEvent: (Event) -> Void
     /// Create event on the calendar stack (caller dismisses this sheet, then pushes).
     let onCreateEvent: () -> Void
+    /// Create Outfit of the Day on the calendar stack (caller dismisses this sheet, then pushes).
+    let onCreateOotd: () -> Void
 
     private let calendar = Calendar.current
     private let dateFormatter: DateFormatter = {
@@ -37,7 +40,8 @@ struct EventDrawerView: View {
         onDismiss: @escaping () -> Void,
         onNavigateDate: @escaping (Date) -> Void,
         onSelectEvent: @escaping (Event) -> Void,
-        onCreateEvent: @escaping () -> Void
+        onCreateEvent: @escaping () -> Void,
+        onCreateOotd: @escaping () -> Void
     ) {
         self.selectedDate = selectedDate
         self.ownerUserId = ownerUserId
@@ -45,6 +49,7 @@ struct EventDrawerView: View {
         self.onNavigateDate = onNavigateDate
         self.onSelectEvent = onSelectEvent
         self.onCreateEvent = onCreateEvent
+        self.onCreateOotd = onCreateOotd
         
         let startOfDay = Calendar.current.startOfDay(for: selectedDate)
         let endOfDay = Calendar.current.date(byAdding: .day, value: 1, to: startOfDay)!
@@ -105,13 +110,24 @@ struct EventDrawerView: View {
 
                         Spacer(minLength: 0)
 
-                        Button(action: { onCreateEvent() }) {
+                        Menu {
+                            Button {
+                                onCreateOotd()
+                            } label: {
+                                Label("Add OOTD", systemImage: "hanger")
+                            }
+                            Button {
+                                onCreateEvent()
+                            } label: {
+                                Label("Add Event", systemImage: "calendar")
+                            }
+                        } label: {
                             Image(systemName: "plus")
                                 .font(.body)
                                 .foregroundColor(.blue)
                                 .frame(width: 44, height: 44)
                         }
-                        .accessibilityLabel("Add event")
+                        .accessibilityLabel("Add")
                     }
                 }
                 .padding(.top, 10)
@@ -129,7 +145,7 @@ struct EventDrawerView: View {
                         Text("No events scheduled")
                             .font(.headline)
                             .foregroundColor(.secondary)
-                        Text("Tap '+' to add an event")
+                        Text("Tap '+' to add an Outfit of the Day or event")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -196,12 +212,76 @@ struct EventDrawerView: View {
 struct EventRowView: View {
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.appCapabilities) private var appCapabilities
-    let event: Event
+    @ObservedObject var event: Event
     /// Calendar day being viewed in the sheet; used to resolve per-day trip wardrobe thumbnails.
     var wardrobeDay: Date? = nil
+    /// Profile upcoming schedule: tshirt/worn under the wardrobe mosaic.
+    var showsWornPicker: Bool = false
+    /// When set (and wardrobe empty), empty placeholder navigates to items/outfit picker.
+    var onAddWardrobe: (() -> Void)? = nil
+    /// Profile upcoming: privacy icon opens visibility menu (like OOTD strip).
+    var allowsPrivacyEdit: Bool = false
+    var onPrivacyChanged: ((WardrobeVisibility) -> Void)? = nil
+
+    @State private var heroSegment: SocialEngagementToolbarSegment = .tshirt
+    @State private var wardrobeRefreshToken = UUID()
+    @State private var showWornAddOptionsDialog = false
+    @State private var showWornImagePicker = false
+    @State private var wornImagePickerSource: UIImagePickerController.SourceType = .photoLibrary
+    @State private var wornPickerUIImage: UIImage? = nil
 
     /// Fits widest compact start label (e.g. "12PM") so AM/PM columns align across rows.
     private static let startTimeColumnWidth: CGFloat = 52
+
+    private var wardrobeThumbnails: [EventSelectedThumbnail] {
+        if let wardrobeDay,
+           event.spansMultipleCalendarDays,
+           let parentId = event.id,
+           let userId = event.userId,
+           !userId.isEmpty,
+           let dayOOTD = EventTripDayWardrobe.findDayOOTD(
+            parentEventId: parentId,
+            day: wardrobeDay,
+            userId: userId,
+            in: viewContext
+           ) {
+            return EventTripDayWardrobe.thumbnails(for: dayOOTD)
+        }
+        return EventTripDayWardrobe.thumbnails(for: event)
+    }
+
+    private var wardrobeHasWornImage: Bool {
+        wardrobeThumbnails.contains { $0.hasWornImage }
+    }
+
+    /// First outfit in the row wardrobe that still needs a worn photo (items-only → nil).
+    private var outfitNeedingWornImage: Outfit? {
+        for thumbnail in wardrobeThumbnails {
+            if case .outfit(let outfit) = thumbnail, !outfit.hasWornImageData {
+                return outfit
+            }
+        }
+        return nil
+    }
+
+    private var canAddWornToOutfit: Bool {
+        showsWornPicker && outfitNeedingWornImage != nil
+    }
+
+    private var wornDisabledSegments: Set<SocialEngagementToolbarSegment> {
+        (wardrobeHasWornImage || canAddWornToOutfit) ? [] : [.worn]
+    }
+
+    private var showsWornAddPlaceholder: Bool {
+        showsWornPicker
+            && heroSegment == .worn
+            && !wardrobeHasWornImage
+            && canAddWornToOutfit
+    }
+
+    private var showsWardrobeBlock: Bool {
+        showsWornPicker || !wardrobeThumbnails.isEmpty
+    }
 
     private var isAllDay: Bool {
         guard let start = event.startDate, let end = event.endDate else { return false }
@@ -290,10 +370,7 @@ struct EventRowView: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .center, spacing: 6) {
                     if appCapabilities.enablesCloudSync {
-                        Image(systemName: event.eventVisibility.iconName)
-                            .font(.caption)
-                            .foregroundColor(.gray)
-                            .frame(width: 14, alignment: .center)
+                        privacyIcon
                     }
 
                     Text(event.name ?? "Untitled Event")
@@ -332,17 +409,173 @@ struct EventRowView: View {
                     }
                 }
 
-                if let uiImage = firstThumbnailImage {
-                    Image(uiImage: uiImage)
-                        .resizable()
-                        .aspectRatio(1, contentMode: .fill)
-                        .frame(maxWidth: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                if showsWardrobeBlock {
+                    Group {
+                        if showsWornAddPlaceholder {
+                            EventWearingWornAddPlaceholder {
+                                showWornAddOptionsDialog = true
+                            }
+                            .aspectRatio(1, contentMode: .fit)
+                        } else if wardrobeThumbnails.isEmpty {
+                            emptyWardrobePlaceholder
+                        } else {
+                            EventSelectedItemsDisplayArea(
+                                thumbnails: wardrobeThumbnails,
+                                prefersWornImage: showsWornPicker && heroSegment == .worn
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .id(wardrobeRefreshToken)
+
+                    if showsWornPicker {
+                        SocialEngagementActionsRow(
+                            segmentSelection: $heroSegment,
+                            showsLikeButton: false,
+                            showsCalendarButton: false,
+                            showsShareButton: false,
+                            showsWornSegment: true,
+                            disabledSegments: wornDisabledSegments
+                        )
+                        .padding(.horizontal, -14)
+                        .onChange(of: wardrobeHasWornImage) { _, hasWorn in
+                            if !hasWorn, !canAddWornToOutfit, heroSegment == .worn {
+                                heroSegment = .tshirt
+                            }
+                        }
+                        .onChange(of: canAddWornToOutfit) { _, canAdd in
+                            if !canAdd, !wardrobeHasWornImage, heroSegment == .worn {
+                                heroSegment = .tshirt
+                            }
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .confirmationDialog(
+            "Add Worn Photo",
+            isPresented: $showWornAddOptionsDialog,
+            titleVisibility: .visible
+        ) {
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                Button("Take Photo") {
+                    wornImagePickerSource = .camera
+                    showWornImagePicker = true
+                }
+            }
+            Button("Choose from Library") {
+                wornImagePickerSource = .photoLibrary
+                showWornImagePicker = true
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .sheet(isPresented: $showWornImagePicker) {
+            ImagePicker(
+                image: $wornPickerUIImage,
+                sourceType: $wornImagePickerSource,
+                allowsEditing: true,
+                completionHandler: { image in
+                    if let image {
+                        saveWornImageToOutfit(image)
+                    }
+                    showWornImagePicker = false
+                    wornPickerUIImage = nil
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var privacyIcon: some View {
+        let icon = Image(systemName: event.eventVisibility.iconName)
+            .font(.caption)
+            .foregroundColor(.gray)
+            .frame(width: 14, alignment: .center)
+
+        if allowsPrivacyEdit {
+            Menu {
+                ForEach(WardrobeVisibility.allCases) { visibility in
+                    Button {
+                        applyPrivacy(visibility)
+                    } label: {
+                        Label {
+                            HStack {
+                                Text(visibility.menuLabel)
+                                if event.eventVisibility == visibility {
+                                    Spacer()
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: visibility.iconName)
+                        }
+                    }
+                }
+            } label: {
+                icon
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Event privacy, \(event.eventVisibility.menuLabel)")
+        } else {
+            icon
+                .accessibilityLabel("Event privacy, \(event.eventVisibility.menuLabel)")
+        }
+    }
+
+    private func applyPrivacy(_ visibility: WardrobeVisibility) {
+        guard event.eventVisibility != visibility else { return }
+        event.eventVisibility = visibility
+        setUpdatedAt(event)
+        do {
+            try viewContext.save()
+            SyncService.shared.syncEventIfNeeded(event)
+            onPrivacyChanged?(visibility)
+        } catch {
+            print("⚠️ Failed to update event privacy from upcoming row: \(error.localizedDescription)")
+        }
+    }
+
+    private var emptyWardrobePlaceholder: some View {
+        Rectangle()
+            .fill(Color(.secondarySystemBackground))
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                VStack(spacing: 10) {
+                    Image(systemName: "plus")
+                        .foregroundStyle(.secondary)
+                        .font(.system(size: 28, weight: .medium))
+                    Text("Tap to add an outfit or items from your closet")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onAddWardrobe?()
+            }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("Add outfit or items")
+    }
+
+    private func saveWornImageToOutfit(_ image: UIImage) {
+        guard let outfit = outfitNeedingWornImage,
+              let data = image.processForStorage() else { return }
+        outfit.wornImage = data
+        setUpdatedAt(outfit)
+        do {
+            try viewContext.save()
+            if outfit.isDraft != true {
+                SyncService.shared.syncOutfitWornUploadIfNeeded(outfit)
+            }
+            heroSegment = .worn
+            wardrobeRefreshToken = UUID()
+        } catch {
+            print("Failed to save worn outfit image from upcoming event row: \(error.localizedDescription)")
+        }
     }
 
     /// Location title when set; otherwise the street line from `fullAddress`.
@@ -367,14 +600,6 @@ struct EventRowView: View {
         }
 
         return fullAddress
-    }
-
-    private var firstThumbnailImage: UIImage? {
-        if let wardrobeDay,
-           let dayImage = event.wardrobeThumbnailImage(for: wardrobeDay, in: viewContext) {
-            return dayImage
-        }
-        return event.calendarThumbnailImage
     }
 }
 

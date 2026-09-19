@@ -65,6 +65,19 @@
         <attribute name="visibility" optional="YES" attributeType="String" defaultValueString="private"/>
         <relationship name="items" optional="YES" toMany="YES" deletionRule="Nullify" ordered="YES" destinationEntity="Item" inverseName="events" inverseEntity="Item"/>
         <relationship name="outfits" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Outfit" inverseName="events" inverseEntity="Outfit"/>
+        <relationship name="wardrobeOptions" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="EventWardrobeOption" inverseName="event" inverseEntity="EventWardrobeOption"/>
+    </entity>
+    <entity name="EventWardrobeOption" representedClassName="EventWardrobeOption" syncable="YES" codeGenerationType="class">
+        <attribute name="id" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="sortOrder" optional="YES" attributeType="Integer 16" defaultValueString="0" usesScalarValueType="YES"/>
+        <attribute name="createdAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="updatedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="userId" optional="YES" attributeType="String"/>
+        <attribute name="isSoftDeleted" optional="YES" attributeType="Boolean" defaultValueString="NO" usesScalarValueType="YES"/>
+        <attribute name="syncedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <relationship name="event" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Event" inverseName="wardrobeOptions" inverseEntity="Event"/>
+        <relationship name="items" optional="YES" toMany="YES" deletionRule="Nullify" ordered="YES" destinationEntity="Item" inverseName="eventWardrobeOptions" inverseEntity="Item"/>
+        <relationship name="outfits" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Outfit" inverseName="eventWardrobeOptions" inverseEntity="Outfit"/>
     </entity>
     <entity name="Item" representedClassName="Item" syncable="YES" codeGenerationType="class">
         <attribute name="id" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
@@ -93,6 +106,7 @@
         <relationship name="collections" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Collection" inverseName="items" inverseEntity="Collection"/>
         <relationship name="colors" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Color" inverseName="items" inverseEntity="Color"/>
         <relationship name="events" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Event" inverseName="items" inverseEntity="Event"/>
+        <relationship name="eventWardrobeOptions" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="EventWardrobeOption" inverseName="items" inverseEntity="EventWardrobeOption"/>
         <relationship name="links" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="Link" inverseName="item" inverseEntity="Link"/>
         <relationship name="location" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Location" inverseName="item" inverseEntity="Location"/>
         <relationship name="outfits" optional="YES" toMany="YES" deletionRule="Nullify" ordered="YES" destinationEntity="Outfit" inverseName="items" inverseEntity="Outfit"/>
@@ -190,7 +204,9 @@
         <attribute name="redressSuggesterAvatarUrl" optional="YES" attributeType="String"/>
         <relationship name="category" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="OutfitCategory" inverseName="outfits" inverseEntity="OutfitCategory"/>
         <relationship name="events" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Event" inverseName="outfits" inverseEntity="Event"/>
+        <relationship name="eventWardrobeOptions" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="EventWardrobeOption" inverseName="outfits" inverseEntity="EventWardrobeOption"/>
         <relationship name="items" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Item" inverseName="outfits" inverseEntity="Item"/>
+        <relationship name="seasons" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Season" inverseName="outfits" inverseEntity="Season"/>
         <relationship name="tags" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Tag" inverseName="outfits" inverseEntity="Tag"/>
     </entity>
     <entity name="OutfitCategory" representedClassName="OutfitCategory" syncable="YES" codeGenerationType="class">
@@ -230,6 +246,7 @@
         <attribute name="syncedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
         <attribute name="updatedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
         <relationship name="item" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Item" inverseName="seasons" inverseEntity="Item"/>
+        <relationship name="outfits" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Outfit" inverseName="seasons" inverseEntity="Outfit"/>
     </entity>
     <entity name="Size" representedClassName="Size" syncable="YES" codeGenerationType="class">
         <attribute name="id" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
@@ -277,6 +294,7 @@
         <attribute name="username" optional="YES" attributeType="String"/>
         <attribute name="usernameChangedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
         <attribute name="displayName" optional="YES" attributeType="String"/>
+        <attribute name="birthday" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
         <attribute name="styleTags" optional="YES" attributeType="String"/>
         <attribute name="friendCount" optional="YES" attributeType="Integer 64" usesScalarValueType="YES"/>
         <attribute name="friendCountUpdatedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>

@@ -14,6 +14,7 @@ class OutfitFilterModel: ObservableObject {
     @Published var selectedTags: Set<Tag> = []
     /// When true, filter outfits with no tags. Mutually exclusive with `selectedTags`.
     @Published var filterTagsNotSet: Bool = false
+    @Published var selectedSeasons: Set<String> = []
     @Published var favoritesOnly: Bool = false
     @Published var sortOrder: ItemSortOrder = .newestFirst
     @Published var searchQuery: String = ""
@@ -29,21 +30,33 @@ class OutfitFilterModel: ObservableObject {
         return selectedTags.compactMap(\.name).sorted().joined(separator: ", ")
     }
 
-    /// OR match on name, outfit category, tags (AND-combined with other filters).
+    var selectedSeasonsDisplayLabel: String? {
+        guard !selectedSeasons.isEmpty else { return nil }
+        return selectedSeasons.sorted().joined(separator: ", ")
+    }
+
+    /// AND across whitespace tokens; each token OR-matches name, outfit category, tags, seasons.
     static func outfitSearchPredicate(query: String) -> NSPredicate? {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return NSCompoundPredicate(orPredicateWithSubpredicates: [
-            NSPredicate(format: "name CONTAINS[cd] %@", trimmed),
-            NSPredicate(format: "category.name CONTAINS[cd] %@", trimmed),
-            NSPredicate(format: "ANY tags.name CONTAINS[cd] %@", trimmed)
-        ])
+        let tokens = ItemFilterModel.searchTokens(from: query)
+        guard !tokens.isEmpty else { return nil }
+        let perToken = tokens.map { token in
+            NSCompoundPredicate(orPredicateWithSubpredicates: [
+                NSPredicate(format: "name CONTAINS[cd] %@", token),
+                NSPredicate(format: "category.name CONTAINS[cd] %@", token),
+                NSPredicate(format: "ANY tags.name CONTAINS[cd] %@", token),
+                NSPredicate(format: "ANY seasons.name CONTAINS[cd] %@", token)
+            ])
+        }
+        return perToken.count == 1
+            ? perToken[0]
+            : NSCompoundPredicate(andPredicateWithSubpredicates: perToken)
     }
 
     func clearAll() {
         selectedCategory = nil
         selectedTags.removeAll()
         filterTagsNotSet = false
+        selectedSeasons.removeAll()
         favoritesOnly = false
         sortOrder = .newestFirst
         searchQuery = ""
@@ -54,6 +67,7 @@ class OutfitFilterModel: ObservableObject {
         var count = 0
         if selectedCategory != nil { count += 1 }
         if !selectedTags.isEmpty || filterTagsNotSet { count += 1 }
+        if !selectedSeasons.isEmpty { count += 1 }
         if favoritesOnly { count += 1 }
         return count
     }
@@ -74,6 +88,13 @@ func makeOutfitPredicate(for filterModel: OutfitFilterModel) -> NSPredicate? {
         let tagNames = filterModel.selectedTags.compactMap { $0.name }
         let tagPredicate = NSPredicate(format: "ANY tags.name IN %@", tagNames)
         subpredicates.append(tagPredicate)
+    }
+
+    // Season filter
+    if !filterModel.selectedSeasons.isEmpty {
+        subpredicates.append(
+            NSPredicate(format: "ANY seasons.name IN %@", Array(filterModel.selectedSeasons))
+        )
     }
     
     // Favorites-only filter

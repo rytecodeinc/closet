@@ -183,7 +183,7 @@ struct FriendsListView<Trailing: View>: View {
     @ViewBuilder
     private func friendRow(_ profile: PublicUserProfile) -> some View {
         HStack(spacing: 12) {
-            if allowsOpeningProfile {
+            if allowsOpeningProfile, !isOwnUser(profile) {
                 Button {
                     openProfile(profile)
                 } label: {
@@ -201,7 +201,13 @@ struct FriendsListView<Trailing: View>: View {
         .padding(.vertical, 4)
     }
 
+    private func isOwnUser(_ profile: PublicUserProfile) -> Bool {
+        guard let ownId = authSession.userId else { return false }
+        return profile.userId == ownId
+    }
+
     private func openProfile(_ profile: PublicUserProfile) {
+        guard !isOwnUser(profile) else { return }
         if let navigationPath {
             navigationPath.wrappedValue.append(ProfileRoute.otherUser(profile))
         } else {
@@ -252,6 +258,7 @@ struct FriendsListView<Trailing: View>: View {
                 }
                 isLoading = false
             }
+            ProfileAvatarImageCache.prefetch(profiles: list)
         } catch {
             await MainActor.run {
                 loadError = error.localizedDescription

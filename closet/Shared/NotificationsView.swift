@@ -14,11 +14,12 @@ private struct RemoteSquareThumbnailView: View {
     var size: CGFloat = 56
 
     @State private var image: UIImage?
+    @State private var loadedURLKey: String?
     @State private var isLoading = false
 
     var body: some View {
         Group {
-            if let image {
+            if let image = displayedImage {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -36,6 +37,13 @@ private struct RemoteSquareThumbnailView: View {
         }
     }
 
+    /// Prefer in-state, then process-wide cache (List filter remounts must not refetch).
+    private var displayedImage: UIImage? {
+        if let image { return image }
+        guard let key = url?.absoluteString else { return nil }
+        return NotificationThumbnailImageCache.image(for: key)
+    }
+
     private var placeholder: some View {
         ZStack {
             Color(.systemGray6)
@@ -46,25 +54,63 @@ private struct RemoteSquareThumbnailView: View {
 
     @MainActor
     private func loadImage() async {
-        image = nil
         guard let url else {
+            image = nil
+            loadedURLKey = nil
             isLoading = false
             return
         }
-        isLoading = true
+
+        let urlKey = url.absoluteString
+        if loadedURLKey == urlKey, image != nil {
+            return
+        }
+        if let cached = NotificationThumbnailImageCache.image(for: urlKey) {
+            image = cached
+            loadedURLKey = urlKey
+            isLoading = false
+            return
+        }
+
+        // Keep prior image when URL changes; only show spinner when nothing to display.
+        isLoading = displayedImage == nil
         defer { isLoading = false }
 
         do {
-            let (data, response) = try await URLSession.shared.data(from: url)
+            var request = URLRequest(url: url)
+            request.cachePolicy = .returnCacheDataElseLoad
+            let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),
                   let loaded = UIImage(data: data) else {
                 return
             }
+            NotificationThumbnailImageCache.store(loaded, for: urlKey)
             image = loaded
+            loadedURLKey = urlKey
         } catch {
-            // Keep placeholder on failure.
+            // Keep placeholder / prior image on failure.
         }
+    }
+}
+
+/// Memory cache for notification content thumbnails (items / outfits / Redress).
+/// Survives `List` remounts when switching All / Items / Outfits / … filters.
+private enum NotificationThumbnailImageCache {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 120
+        c.totalCostLimit = 48 * 1024 * 1024
+        return c
+    }()
+
+    static func image(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    static func store(_ image: UIImage, for key: String) {
+        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        cache.setObject(image, forKey: key as NSString, cost: max(cost, 1))
     }
 }
 
@@ -84,9 +130,6 @@ struct NotificationsBellButton: View {
         }
         .task(id: authSession.userId) {
             await refreshUnreadCount()
-        }
-        .onAppear {
-            Task { await refreshUnreadCount() }
         }
     }
 
@@ -146,7 +189,7 @@ struct NotificationsView: View {
     @State private var isLoadingNotifications = false
     @State private var notificationsError: String?
     @State private var respondingNotificationIds: Set<UUID> = []
-    @State private var selectedPendingRedress: PendingRedressNavigationDestination?
+    @State private var selectedPendingRedress: RedressDetailDestination?
     @State private var selectedLikedOutfitURI: String?
     @State private var selectedLikedItemURI: String?
     @State private var selectedProfile: PublicUserProfile?
@@ -168,7 +211,7 @@ struct NotificationsView: View {
             .navigationTitle("Notifications")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $selectedPendingRedress) { destination in
-                PendingOutfitDetailView(
+                RedressDetailView(
                     recipientUserId: destination.recipientUserId,
                     wardrobeId: destination.wardrobeId,
                     suggestionSummary: destination.suggestionSummary,
@@ -359,7 +402,11 @@ struct NotificationsView: View {
             return notification.type == "content_like"
                 && notification.payload?["target_type"] == "item"
         case .outfits:
-            if notification.type == "outfit_suggestion" { return true }
+            if notification.type == "outfit_suggestion"
+                || notification.type == "outfit_suggestion_accepted"
+                || notification.type == "outfit_suggestion_declined" {
+                return true
+            }
             if notification.type == "content_share",
                notification.payload?["target_type"] == "outfit" {
                 return true
@@ -416,7 +463,12 @@ struct NotificationsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 notificationPrimaryLine(notification)
 
-                if notification.type != "outfit_suggestion",
+                if notification.type == "event_invite",
+                   let caption = eventInviteCaption(for: notification) {
+                    Text(caption)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else if notification.type != "outfit_suggestion",
                    let body = notification.body, !body.isEmpty {
                     Text(body)
                         .font(.subheadline)
@@ -518,7 +570,7 @@ struct NotificationsView: View {
     @ViewBuilder
     private func notificationDateLine(_ notification: NotificationRecord) -> some View {
         // Same typography as FriendsView display name.
-        let dateText = Text(notification.created_at, style: .date)
+        let dateText = Text(notificationDateText(notification.created_at))
             .font(.subheadline)
             .foregroundStyle(.secondary)
 
@@ -533,6 +585,48 @@ struct NotificationsView: View {
             dateText
         }
     }
+
+    /// First week: relative → weekday. This year: `MMM d`. Older years: `MMM d, yyyy`.
+    private func notificationDateText(_ date: Date) -> String {
+        let calendar = Calendar.current
+        let now = Date()
+        let startNow = calendar.startOfDay(for: now)
+        let startDate = calendar.startOfDay(for: date)
+        let dayDelta = calendar.dateComponents([.day], from: startDate, to: startNow).day ?? 0
+
+        if (0..<7).contains(dayDelta) {
+            if dayDelta == 0 {
+                let minutes = max(0, Int(now.timeIntervalSince(date) / 60))
+                if minutes < 1 { return "Just now" }
+                if minutes < 60 { return "\(minutes)m ago" }
+                let hours = max(1, minutes / 60)
+                return "\(hours)h ago"
+            }
+            if dayDelta == 1 { return "Yesterday" }
+            return Self.weekdayFormatter.string(from: date)
+        }
+
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        return (sameYear ? Self.thisYearDateFormatter : Self.olderYearDateFormatter).string(from: date)
+    }
+
+    private static let weekdayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "EEEE"
+        return formatter
+    }()
+
+    private static let thisYearDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d"
+        return formatter
+    }()
+
+    private static let olderYearDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d, yyyy"
+        return formatter
+    }()
 
     @ViewBuilder
     private func trailingContentThumbnail(for notification: NotificationRecord) -> some View {
@@ -730,6 +824,8 @@ struct NotificationsView: View {
     private func actorNameParsedFromTitle(_ notification: NotificationRecord) -> String? {
         let title = notification.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let midPhrases = [
+            " invited you",
+            " sent you an invitation",
             " has sent you an invitation to",
             " accepted your invitation to",
             " declined your invitation to"
@@ -749,6 +845,7 @@ struct NotificationsView: View {
             " liked your outfit",
             " shared an item with you",
             " shared an outfit with you",
+            " invited you",
             " invited you to an event"
         ]
         for suffix in suffixes where title.hasSuffix(suffix) {
@@ -789,14 +886,12 @@ struct NotificationsView: View {
             return " shared an \(noun) with you"
         case "outfit_suggestion":
             return " redressed you"
+        case "outfit_suggestion_accepted":
+            return " accepted your Redress"
+        case "outfit_suggestion_declined":
+            return " declined your Redress"
         case "event_invite":
-            let eventName = notification.payload?["event_name"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let dateLabel = notification.payload?["event_date_label"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let namePart = (eventName?.isEmpty == false) ? eventName! : "an event"
-            if let dateLabel, !dateLabel.isEmpty {
-                return " has sent you an invitation to \(namePart) on \(dateLabel)"
-            }
-            return " has sent you an invitation to \(namePart)"
+            return " invited you"
         case "event_invite_accepted":
             let eventName = notification.payload?["event_name"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             let namePart = (eventName?.isEmpty == false) ? eventName! : "an event"
@@ -811,6 +906,25 @@ struct NotificationsView: View {
                 return String(notification.title.dropFirst(name.count))
             }
             return notification.title.isEmpty ? "" : " — \(notification.title)"
+        }
+    }
+
+    private func eventInviteCaption(for notification: NotificationRecord) -> String? {
+        let eventName = notification.payload?["event_name"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let dateLabel = notification.payload?["event_date_label"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let namePart = (eventName?.isEmpty == false) ? eventName : nil
+        let datePart = (dateLabel?.isEmpty == false) ? dateLabel : nil
+        switch (namePart, datePart) {
+        case let (name?, date?):
+            return "\(name) · \(date)"
+        case let (name?, nil):
+            return name
+        case let (nil, date?):
+            return date
+        case (nil, nil):
+            return nil
         }
     }
 
@@ -895,7 +1009,7 @@ struct NotificationsView: View {
         )
 
         await MainActor.run {
-            selectedPendingRedress = PendingRedressNavigationDestination(
+            selectedPendingRedress = RedressDetailDestination(
                 recipientUserId: recipientUserId,
                 wardrobeId: wardrobeId,
                 suggestionSummary: summary,
@@ -1009,24 +1123,36 @@ struct NotificationsView: View {
                 .foregroundColor(.secondary)
         } else {
             HStack(spacing: 12) {
-                Button {
-                    Task { await respondToEventInvite(notification: notification, accept: true) }
-                } label: {
-                    if isBusy {
-                        ProgressView().scaleEffect(0.8)
-                    } else {
-                        Text("Accept")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isBusy)
-
                 Button(role: .destructive) {
                     showDeclineEventConfirmFor = notification.id
                 } label: {
                     Text("Decline")
                 }
                 .buttonStyle(.bordered)
+                .disabled(isBusy)
+
+                Button {
+                    Task { await respondToEventInvite(notification: notification, accept: true) }
+                } label: {
+                    Group {
+                        if isBusy {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.8)
+                        } else {
+                            Text("Accept")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.cayenne.gradient)
+                    )
+                }
+                .buttonStyle(.plain)
                 .disabled(isBusy)
             }
         }
@@ -1196,6 +1322,7 @@ struct NotificationsView: View {
         await MainActor.run {
             actorProfilesByUserId.merge(profilesById) { _, new in new }
         }
+        ProfileAvatarImageCache.prefetch(profiles: Array(profilesById.values))
     }
 
     private func notificationRequiresAction(_ notification: NotificationRecord) -> Bool {
@@ -1205,10 +1332,13 @@ struct NotificationsView: View {
     }
 
     private func loadSuggestionThumbnailURLs(for notifications: [NotificationRecord]) async {
-        var urls: [UUID: URL] = [:]
+        let existing = await MainActor.run { suggestionThumbnailURLs }
+        var urls = existing
 
         for notification in notifications where notification.type == "outfit_suggestion" {
             guard let suggestionId = suggestionId(for: notification) else { continue }
+            // Keep prior resolution across reloads / filter remounts — don't re-hit the API.
+            if urls[suggestionId] != nil { continue }
 
             if let payloadURL = outfitSuggestionImageURL(for: notification) {
                 urls[suggestionId] = payloadURL

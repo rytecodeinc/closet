@@ -1,22 +1,19 @@
 ---
-description: Deferred — other-user profile bottom bar Wishlist (list for that person)
+description: Deferred — other-user profile gift list (superseded detail)
 globs: closet/Profile View/ProfileView.swift
 alwaysApply: false
 ---
 
-# Deferred: other-user bottom bar — Wishlist (for them)
+# Deferred: other-user profile — gift list (pointer)
 
-**Status:** Parked. Do not add Wishlist to the other-user profile bottom bar unless the user asks.
+**Status:** Parked. Do not implement unless the user asks.
 
-## Product intent
+## Superseded by
 
-Add a **Wishlist** action to the other-user profile bottom bar (alongside Friends / Redress).
+Full product decisions live in **`friend-gift-list-share-deferred.mdc`** (share choice **Add to Friend's Gift List**, friends-only picker, private/shared privacy, gift icon sheet, notifications, sync/RLS).
 
-This is **not** that person’s public wishlist wardrobe. It is **the signed-in user’s list of things for that person** (gift / ideas list keyed to the viewed user).
+This note originally called for a bottom-bar **Wishlist** action meaning “my list for that person,” not their wardrobe wishlist. Prefer the **gift icon → sheet** UX in the superseding rule when building.
 
-## When revisiting
+## When done
 
-1. Bottom bar: new Wishlist entry (icon + label), same layout language as existing actions.
-2. Model + storage: per-viewer → per-recipient list (local and/or cloud); clarify vs existing Wishlist wardrobe type.
-3. UX: create/browse/edit items intended for that person; keep clearly separate from viewing their wardrobe wishlist.
-4. Remove this rule once shipped or explicitly won’t-do.
+Remove this rule together with `friend-gift-list-share-deferred.mdc` once shipped or explicitly won’t-do.

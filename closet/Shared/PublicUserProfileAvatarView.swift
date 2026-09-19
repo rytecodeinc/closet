@@ -2,7 +2,8 @@
 //  PublicUserProfileAvatarView.swift
 //  closet
 //
-//  Circular avatar for public profiles: remote image when `avatarUrl` is set, otherwise initials.
+//  Circular avatar for public profiles: remote image when `avatarUrl` is set.
+//  Uses memory + disk cache (see ProfileAvatarImageCache); gray placeholder when unknown.
 //
 
 import SwiftUI
@@ -22,11 +23,11 @@ struct PublicUserProfileAvatarView: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
-            } else if resolvedRemoteURL != nil, isLoadingRemote {
-                initialsPlaceholder
-                    .overlay { ProgressView() }
+            } else if isLoadingRemote {
+                grayPlaceholder
+                    .overlay { ProgressView().scaleEffect(0.7) }
             } else {
-                initialsPlaceholder
+                grayPlaceholder
             }
         }
         .frame(width: size, height: size)
@@ -36,18 +37,19 @@ struct PublicUserProfileAvatarView: View {
         }
     }
 
-    /// Prefer local file, then loaded state, then in-memory cache (avoids initials flash on remount).
+    /// Local file → in-state → memory/disk for URL → last-known for userId (no initials flash).
     private var displayedImage: UIImage? {
         if let resolvedLocalImage { return resolvedLocalImage }
         if let remoteImage { return remoteImage }
-        if let urlKey = resolvedRemoteURL?.absoluteString {
-            return ProfileAvatarImageCache.image(for: urlKey)
+        if let urlKey = resolvedRemoteURL?.absoluteString,
+           let cached = ProfileAvatarImageCache.image(for: urlKey) {
+            return cached
         }
-        return nil
+        return ProfileAvatarImageCache.image(forUserId: profile.userId)
     }
 
     private var remoteLoadToken: String {
-        resolvedRemoteURL?.absoluteString ?? ""
+        "\(profile.userId.uuidString)|\(resolvedRemoteURL?.absoluteString ?? "")"
     }
 
     private var resolvedLocalImage: UIImage? {
@@ -68,7 +70,7 @@ struct PublicUserProfileAvatarView: View {
         return nil
     }
 
-    /// HTTPS (or other remote) URL — never a missing `file://` path (AsyncImage logs cache errors).
+    /// HTTPS (or other remote) URL — never a missing `file://` path.
     private var resolvedRemoteURL: URL? {
         guard let url = resolvedStoredURL, !url.isFileURL else { return nil }
         return url
@@ -82,7 +84,17 @@ struct PublicUserProfileAvatarView: View {
 
     @MainActor
     private func loadRemoteImageIfNeeded() async {
-        guard resolvedLocalImage == nil, let url = resolvedRemoteURL else {
+        if let local = resolvedLocalImage {
+            remoteImage = local
+            isLoadingRemote = false
+            return
+        }
+
+        guard let url = resolvedRemoteURL else {
+            // No remote URL: still surface last-known disk/memory face if we have one.
+            if remoteImage == nil, let last = ProfileAvatarImageCache.image(forUserId: profile.userId) {
+                remoteImage = last
+            }
             isLoadingRemote = false
             return
         }
@@ -91,6 +103,8 @@ struct PublicUserProfileAvatarView: View {
         if loadedRemoteURLString == urlKey, remoteImage != nil {
             return
         }
+
+        // Exact URL hit (memory or disk).
         if let cached = ProfileAvatarImageCache.image(for: urlKey) {
             remoteImage = cached
             loadedRemoteURLString = urlKey
@@ -98,20 +112,17 @@ struct PublicUserProfileAvatarView: View {
             return
         }
 
-        // Keep any existing image visible while fetching a *new* URL.
-        if loadedRemoteURLString != urlKey {
-            // Only blank when switching to a different avatar URL.
-            if remoteImage != nil, loadedRemoteURLString != nil {
-                remoteImage = nil
-            }
+        // Different URL / cold: keep last-known for this user while fetching (no blank/initials).
+        if remoteImage == nil, let lastKnown = ProfileAvatarImageCache.image(forUserId: profile.userId) {
+            remoteImage = lastKnown
         }
 
-        isLoadingRemote = true
+        isLoadingRemote = remoteImage == nil
         defer { isLoadingRemote = false }
 
         do {
             var request = URLRequest(url: url)
-            // Prefer cache for steady UI; uploads use unique `?v=` so new photos still refresh.
+            // Prefer URLSession cache; uploads use unique `?v=` so new photos still refresh.
             request.cachePolicy = .returnCacheDataElseLoad
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse,
@@ -119,60 +130,23 @@ struct PublicUserProfileAvatarView: View {
                   let image = UIImage(data: data) else {
                 return
             }
-            ProfileAvatarImageCache.store(image, for: urlKey)
+            let etag = http.value(forHTTPHeaderField: "ETag")
+            ProfileAvatarImageCache.store(
+                image,
+                jpegData: data,
+                for: urlKey,
+                userId: profile.userId,
+                etag: etag
+            )
             remoteImage = image
             loadedRemoteURLString = urlKey
         } catch {
-            // Keep initials / previous image on failure.
+            // Keep last-known / gray placeholder on failure.
         }
     }
 
-    private var initialsPlaceholder: some View {
-        ZStack {
-            Circle()
-                .fill(initialsBackgroundColor)
-            Text(profileInitials)
-                .font(.system(size: size * 0.38, weight: .semibold, design: .rounded))
-                .foregroundStyle(.primary.opacity(0.85))
-                .minimumScaleFactor(0.5)
-                .lineLimit(1)
-        }
-    }
-
-    private var profileInitials: String {
-        let name = profile.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !name.isEmpty {
-            let parts = name.split(separator: " ").filter { !$0.isEmpty }
-            if parts.count >= 2 {
-                let a = parts[0].prefix(1)
-                let b = parts[parts.count - 1].prefix(1)
-                return "\(a)\(b)".uppercased()
-            }
-            return String(name.prefix(2)).uppercased()
-        }
-        return String(profile.username.prefix(2)).uppercased()
-    }
-
-    private var initialsBackgroundColor: Color {
-        var hasher = Hasher()
-        hasher.combine(profile.userId)
-        let h = abs(hasher.finalize()) % 360
-        return Color(hue: Double(h) / 360.0, saturation: 0.38, brightness: 0.88)
-    }
-}
-
-enum ProfileAvatarImageCache {
-    private static let cache = NSCache<NSString, UIImage>()
-
-    static func image(for key: String) -> UIImage? {
-        cache.object(forKey: key as NSString)
-    }
-
-    static func store(_ image: UIImage, for key: String) {
-        cache.setObject(image, forKey: key as NSString)
-    }
-
-    static func remove(for key: String) {
-        cache.removeObject(forKey: key as NSString)
+    private var grayPlaceholder: some View {
+        Circle()
+            .fill(Color(.systemGray5))
     }
 }

@@ -20,13 +20,28 @@ struct EventDetailView: View {
     @State private var isWhatExpanded = true
     @State private var isWhenExpanded = true
     @State private var isWhereExpanded = true
-    @State private var isWardrobeExpanded = true
     @State private var heroSegment: SocialEngagementToolbarSegment = .tshirt
     @State private var wardrobeDayIndex = 0
     @State private var isWardrobeGridLayout = false
+    @State private var wardrobeIntentMode: WardrobeIntentMode = .wearing
+    @State private var optionPendingFinalize: EventWardrobeOption?
+    @State private var showFinalizeOptionConfirm = false
+    /// UI-only reaction stub until options sync + reaction backend ship.
+    @State private var localOptionReactions: [NSManagedObjectID: EventWardrobeOptionReactionKind] = [:]
+    @State private var reactionPickerOptionID: NSManagedObjectID? = nil
+    /// Deciding options default to 2×2 grid; `false` = one option at a time.
+    @State private var isDecidingOptionsGridLayout = true
+    @State private var decidingSingleOptionIndex = 0
     @State private var eventParticipants: [EventParticipantRecord] = []
+    @State private var showParticipantsSheet = false
     @State private var showCopiedAddressToast = false
-
+    @State private var wardrobeViewMode: EventWardrobeViewMode = .own
+    /// Group overview defaults to 2×2 people; `false` = one person at a time (like Deciding).
+    @State private var isGroupOverviewGridLayout = true
+    @State private var groupOverviewPersonIndex = 0
+    @State private var pendingRedressCount = 0
+    @State private var showRedressReview = false
+    
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.appCapabilities) private var appCapabilities
     @EnvironmentObject private var authSession: AuthSession
@@ -36,7 +51,7 @@ struct EventDetailView: View {
         entity: UserProfile.entity(),
         sortDescriptors: []
     ) private var allUserProfiles: FetchedResults<UserProfile>
-
+    
     private var isAllDay: Bool {
         guard let start = event.startDate, let end = event.endDate else { return false }
         let calendar = Calendar.current
@@ -45,7 +60,7 @@ struct EventDetailView: View {
         return (startComponents.hour == 0 && startComponents.minute == 0) &&
                (endComponents.hour == 0 && endComponents.minute == 0)
     }
-
+    
     private var usesPerDayWardrobe: Bool {
         guard let start = event.startDate,
               let end = event.endDate else { return false }
@@ -83,7 +98,7 @@ struct EventDetailView: View {
     private var selectedItems: [Item] {
         guard let source = wardrobeSourceEvent,
               let itemsOrderedSet = source.items as? NSOrderedSet else { return [] }
-        return itemsOrderedSet.array as? [Item] ?? []
+            return itemsOrderedSet.array as? [Item] ?? []
     }
 
     private var selectedOutfits: [Outfit] {
@@ -97,9 +112,60 @@ struct EventDetailView: View {
             // Keep WARDROBE visible for multi-day trips even before day outfits exist.
             return true
         }
-        return !selectedItems.isEmpty || !selectedOutfits.isEmpty
+        if hasWardrobeContent { return true }
+        return !wardrobeOptions.isEmpty
     }
 
+    private var wardrobeOptions: [EventWardrobeOption] {
+        guard let source = wardrobeSourceEvent else { return [] }
+        return EventWardrobeOptions.activeOptions(for: source)
+    }
+
+    private var showsWardrobeIntentPicker: Bool {
+        !(usesPerDayWardrobe && isWardrobeGridLayout)
+    }
+
+    private var decidingOptionSlots: [EventWardrobeOption?] {
+        var slots: [EventWardrobeOption?] = []
+        for index in 0..<EventWardrobeOptions.pageSize {
+            if index < wardrobeOptions.count {
+                slots.append(wardrobeOptions[index])
+            } else {
+                slots.append(nil)
+            }
+        }
+        return slots
+    }
+
+    private var isEventHost: Bool {
+        guard let eventUserId = event.userId else { return true }
+        return authSession.userId?.uuidString == eventUserId
+    }
+
+    private var showsRedressReviewToolbarButton: Bool {
+        appCapabilities.enablesFriendsAndSharing
+            && isEventHost
+            && pendingRedressCount > 0
+    }
+
+    @MainActor
+    private func refreshPendingRedressCount() async {
+        guard appCapabilities.enablesFriendsAndSharing,
+              isEventHost,
+              let eventId = event.id else {
+            pendingRedressCount = 0
+            return
+        }
+        do {
+            let rows = try await supabaseService.fetchRecipientOutfitSuggestionsForEvent(
+                eventId: eventId,
+                forceRefresh: true
+            )
+            pendingRedressCount = rows.count
+        } catch {
+            print("⚠️ Failed to load event Redress count: \(error.localizedDescription)")
+        }
+    }
 
     private var copyableLocationText: String? {
         let locationName = event.location?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -197,23 +263,82 @@ struct EventDetailView: View {
         let endDate = event.endDate ?? startDate
         let formatter = DateFormatter()
         formatter.dateFormat = "EEE, MMM d"
+        let calendar = Calendar.current
         if isAllDay {
             let startText = formatter.string(from: startDate)
-            if Calendar.current.isDate(startDate, inSameDayAs: endDate) {
+            if calendar.isDate(startDate, inSameDayAs: endDate) {
                 return startText
             }
             return "\(startText) – \(formatter.string(from: endDate))"
         }
+        if calendar.isDate(startDate, inSameDayAs: endDate) {
+            let samePeriod =
+                (calendar.component(.hour, from: startDate) < 12)
+                == (calendar.component(.hour, from: endDate) < 12)
+            let startTime = compactTime(startDate, includePeriod: !samePeriod)
+            let endTime = compactTime(endDate, includePeriod: true)
+            return "\(formatter.string(from: startDate)) · \(startTime) - \(endTime)"
+        }
         return "\(dateTimeLine(for: startDate))\n\(dateTimeLine(for: endDate))"
+    }
+
+    private var showsGroupWardrobeSwitcher: Bool {
+        // TEMP: ungated for UX testing — restore cloud + accepted-guest gates before ship.
+        true
+    }
+
+    private var showsWardrobeSection: Bool {
+        hasSelection || showsGroupWardrobeSwitcher
+    }
+
+    private var groupOverviewPeople: [EventGroupOverviewPerson] {
+        EventGroupWardrobeParticipants.overviewPeople(
+            from: eventParticipants,
+            hostFallback: whoHostProfile
+        )
+    }
+
+    private var ownDecidingOptionsForOverview: [EventWardrobeOption] {
+        filledDecidingOptions
     }
 
     var body: some View {
         List {
-            if hasSelection {
+            if showsWardrobeSection {
                 Section {
-                    if isWardrobeExpanded {
+                    EventWardrobeSectionTitleRow(
+                        showsGroupSwitcher: showsGroupWardrobeSwitcher,
+                        viewMode: $wardrobeViewMode
+                    )
+                    .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 4, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color(.systemBackground))
+
+                    if wardrobeViewMode == .groupOverview, showsGroupWardrobeSwitcher {
+                        EventGroupWardrobeOverviewGrid(
+                            people: groupOverviewPeople,
+                            currentUserId: authSession.userId,
+                            ownWearingThumbnails: wearingThumbnails,
+                            ownDecidingOptions: ownDecidingOptionsForOverview,
+                            isGridLayout: $isGroupOverviewGridLayout,
+                            selectedPersonIndex: $groupOverviewPersonIndex,
+                            prefersWornImage: heroSegment == .worn,
+                            localOptionReactions: $localOptionReactions,
+                            reactionPickerOptionID: $reactionPickerOptionID
+                        )
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                        groupOverviewEngagementRow
+                            .listRowInsets(EdgeInsets())
+                            .listRowSeparator(.hidden)
+                    } else {
                         if usesPerDayWardrobe {
                             wardrobeDaySwitcherRow
+                                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
+                                .listRowSeparator(.hidden)
+                        }
+                        if showsWardrobeIntentPicker {
+                            wardrobeIntentPickerRow
                                 .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
                                 .listRowSeparator(.hidden)
                         }
@@ -224,16 +349,27 @@ struct EventDetailView: View {
                             .listRowInsets(EdgeInsets())
                             .listRowSeparator(.hidden)
                     }
-                } header: {
-                    sectionHeader("WARDROBE", isExpanded: $isWardrobeExpanded)
                 }
                 .listSectionSpacing(0)
+                .onChange(of: showsGroupWardrobeSwitcher) { _, canShow in
+                    if !canShow { wardrobeViewMode = .own }
+                }
+                .onChange(of: wardrobeViewMode) { _, mode in
+                    if mode == .groupOverview {
+                        isGroupOverviewGridLayout = true
+                        groupOverviewPersonIndex = 0
+                        heroSegment = .tshirt
+                    }
+                }
             }
 
             if appCapabilities.enablesCloudSync {
                 Section {
                     if isWhoExpanded {
                         privacyRow
+                        if isEventHost {
+                            inviteParticipantsRow
+                        }
                         whoParticipantRows
                     }
                 } header: {
@@ -265,7 +401,7 @@ struct EventDetailView: View {
                     if isWhenExpanded {
                         if let value = dateTimeCombinedLine {
                             detailFieldRow(
-                                label: "Date & Time",
+                                label: "Date",
                                 value: value,
                                 caption: isAllDay ? "All-day" : nil,
                                 allowsMultiline: !isAllDay && value.contains("\n"),
@@ -279,7 +415,7 @@ struct EventDetailView: View {
                 .listSectionSpacing(4)
             }
 
-            if hasEventLocation {
+                if hasEventLocation {
                 Section {
                     if isWhereExpanded {
                         detailFieldRow(
@@ -313,13 +449,38 @@ struct EventDetailView: View {
         .toolbar(tabBarHideState.shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
         .onAppear { tabBarHideState.shouldHideTabBar = true }
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if showsRedressReviewToolbarButton {
+                    Button {
+                        showRedressReview = true
+                    } label: {
+                        Image("Redress.SFSymbol")
+                            .resizable()
+                            .renderingMode(.template)
+                            .scaledToFit()
+                            .frame(width: 18, height: 18)
+                    }
+                    .accessibilityLabel("Review Redress")
+                }
                 Button("Edit") {
                     navigationPath.append(
                         CalendarRoute.editEvent(event.objectID.uriRepresentation().absoluteString)
                     )
                 }
             }
+        }
+        .navigationDestination(isPresented: $showRedressReview) {
+            RedressReviewView(
+                event: event,
+                tabBarHideState: tabBarHideState,
+                backButtonTitle: event.isOutfitOfTheDay ? "Outfit of the Day" : "Event"
+            )
+        }
+        .task(id: event.id) {
+            await refreshPendingRedressCount()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("Closet.PendingRedressResolved"))) { _ in
+            Task { await refreshPendingRedressCount() }
         }
         .onChange(of: navigationPath.count) { _, _ in
             viewContext.refresh(event, mergeChanges: true)
@@ -328,6 +489,33 @@ struct EventDetailView: View {
         }
         .task(id: event.id) {
             await loadEventParticipants()
+            // Prefer Wearing when a chosen look exists; only open Deciding when options are the sole wardrobe.
+            if !wardrobeOptions.isEmpty && !hasWardrobeContent {
+                wardrobeIntentMode = .deciding
+            } else {
+                wardrobeIntentMode = .wearing
+            }
+        }
+        .alert(finalizeOptionAlertTitle, isPresented: $showFinalizeOptionConfirm) {
+            Button("Cancel", role: .cancel) {
+                optionPendingFinalize = nil
+            }
+            Button("Wear") {
+                if let option = optionPendingFinalize {
+                    finalizeWardrobeOption(option)
+                }
+                optionPendingFinalize = nil
+            }
+        } message: {
+            Text("Save this option to wear for this event. Other options will be cleared.")
+        }
+        .sheet(isPresented: $showParticipantsSheet) {
+            EventParticipantsSheet(
+                hostProfile: currentUserAvatarProfile,
+                eventName: event.name ?? "",
+                participants: $eventParticipants,
+                onEnsureEventSaved: ensureEventIdForInvite
+            )
         }
         .overlay(alignment: .top) {
             if showCopiedAddressToast {
@@ -359,13 +547,44 @@ struct EventDetailView: View {
 
     // MARK: - Rows
 
+    private var wardrobeIntentPickerRow: some View {
+        Picker("Wardrobe mode", selection: $wardrobeIntentMode) {
+            ForEach(WardrobeIntentMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+        .onChange(of: wardrobeIntentMode) { _, mode in
+            reactionPickerOptionID = nil
+            optionPendingFinalize = nil
+            if mode == .deciding {
+                isWardrobeGridLayout = false
+                isDecidingOptionsGridLayout = true
+                decidingSingleOptionIndex = 0
+            } else {
+                isWardrobeGridLayout = false
+            }
+        }
+        .accessibilityLabel("Wardrobe mode")
+    }
+
     private var itemsHeroRow: some View {
         Color(.systemBackground)
             .aspectRatio(1, contentMode: .fit)
             .overlay { heroOverlayContent }
             .clipped()
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(usesPerDayWardrobe ? "Trip day wardrobe" : "Event items and outfits")
+            .accessibilityLabel(itemsHeroAccessibilityLabel)
+    }
+
+    private var itemsHeroAccessibilityLabel: String {
+        if usesPerDayWardrobe && isWardrobeGridLayout {
+            return "Trip day outfits at a glance"
+        }
+        if wardrobeIntentMode == .deciding {
+            return usesPerDayWardrobe ? "Wardrobe options for selected day" : "Wardrobe options"
+        }
+        return usesPerDayWardrobe ? "Trip day wardrobe" : "Event items and outfits"
     }
 
     @ViewBuilder
@@ -374,57 +593,264 @@ struct EventDetailView: View {
             tripDayGridOverlay
         } else if !usesPerDayWardrobe && isWardrobeGridLayout {
             selectionGridOverlay
-        } else {
-            TabView(selection: $heroSegment) {
-                itemsHeroPage
-                    .tag(SocialEngagementToolbarSegment.tshirt)
-                wornHeroPage
-                    .tag(SocialEngagementToolbarSegment.worn)
+        } else if wardrobeIntentMode == .deciding {
+            ZStack {
+                optionsGridOverlay
+                    .opacity(isDecidingOptionsGridLayout ? 1 : 0)
+                    .allowsHitTesting(isDecidingOptionsGridLayout)
+                optionsSingleOverlay
+                    .opacity(isDecidingOptionsGridLayout ? 0 : 1)
+                    .allowsHitTesting(!isDecidingOptionsGridLayout)
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
+        } else {
+            // Wearing matches deciding: same mosaic, worn via prefersWornImage.
+            itemsHeroPage
+        }
+    }
+
+    private var optionsGridOverlay: some View {
+        let cells = decidingOptionSlots
+        return VStack(spacing: 1) {
+            HStack(spacing: 1) {
+                optionGridCell(cells[0], slotOffset: 0)
+                optionGridCell(cells[1], slotOffset: 1)
+            }
+            HStack(spacing: 1) {
+                optionGridCell(cells[2], slotOffset: 2)
+                optionGridCell(cells[3], slotOffset: 3)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.systemBackground))
+    }
+
+    private var optionsSingleOverlay: some View {
+        let options = filledDecidingOptions
+        return Group {
+            if options.isEmpty {
+                optionsGridOverlay
+            } else {
+                TabView(selection: $decidingSingleOptionIndex) {
+                    ForEach(Array(options.enumerated()), id: \.element.objectID) { index, option in
+                        optionSinglePage(option)
+                            .tag(index)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(.systemBackground))
+                .onAppear { clampDecidingSingleOptionIndex() }
+                .onChange(of: options.count) { _, _ in
+                    clampDecidingSingleOptionIndex()
+                }
+                .onChange(of: decidingSingleOptionIndex) { _, _ in
+                    reactionPickerOptionID = nil
+                    if heroSegment == .worn, !currentDecidingOptionHasWornImage {
+                        heroSegment = .tshirt
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func optionSinglePage(_ option: EventWardrobeOption) -> some View {
+        let letter = EventWardrobeOptions.optionLetter(for: option, among: wardrobeOptions)
+        let isFinalizeCandidate = optionPendingFinalize?.objectID == option.objectID
+        ZStack {
+            ZStack {
+                Color(.systemBackground)
+                EventSelectedItemsDisplayArea(
+                    thumbnails: EventWardrobeOptions.thumbnails(for: option),
+                    fillsEdgeToEdge: true,
+                    prefersWornImage: heroSegment == .worn
+                )
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                if isFinalizeCandidate {
+                    Rectangle()
+                        .strokeBorder(Color.cayenne, lineWidth: 3)
+                }
+            }
+            .allowsHitTesting(false)
+
+            VStack {
+                HStack {
+                    EventWardrobeOptionLetterBadge(
+                        letter: letter,
+                        isSelected: isFinalizeCandidate,
+                        action: isEventHost
+                            ? {
+                                reactionPickerOptionID = nil
+                                promptWearOption(option)
+                            }
+                            : nil
+                    )
+                    Spacer(minLength: 0)
+                }
+                Spacer(minLength: 0)
+                HStack(alignment: .bottom) {
+                    Spacer(minLength: 0)
+                    EventWardrobeOptionReactionControl(
+                        selected: localOptionReactions[option.objectID],
+                        isExpanded: reactionPickerOptionID == option.objectID,
+                        onToggleExpanded: {
+                            if reactionPickerOptionID == option.objectID {
+                                reactionPickerOptionID = nil
+                            } else {
+                                reactionPickerOptionID = option.objectID
+                            }
+                        },
+                        onSelect: { kind in
+                            if let kind {
+                                localOptionReactions[option.objectID] = kind
+                            } else {
+                                localOptionReactions.removeValue(forKey: option.objectID)
+                            }
+                            reactionPickerOptionID = nil
+                        }
+                    )
+                }
+            }
+        }
+        .accessibilityLabel("Option \(letter)")
+    }
+
+    @ViewBuilder
+    private func optionGridCell(_ option: EventWardrobeOption?, slotOffset: Int) -> some View {
+        let hasContent = option.map { EventWardrobeOptions.hasWardrobeContent($0) } ?? false
+        let letter = EventWardrobeOptions.optionLetter(sortOrder: Int16(slotOffset))
+        let isFinalizeCandidate =
+            option != nil
+            && optionPendingFinalize?.objectID == option?.objectID
+        ZStack {
+            Button {
+                guard let option, hasContent,
+                      let index = filledDecidingOptions.firstIndex(where: { $0.objectID == option.objectID }) else {
+                    return
+                }
+                reactionPickerOptionID = nil
+                decidingSingleOptionIndex = index
+                isDecidingOptionsGridLayout = false
+            } label: {
+                ZStack {
+                    Color(.secondarySystemBackground)
+                    if let option, hasContent {
+                        Color(.systemBackground)
+                        EventSelectedItemsDisplayArea(
+                            thumbnails: EventWardrobeOptions.thumbnails(for: option),
+                            fillsEdgeToEdge: true,
+                            prefersWornImage: heroSegment == .worn
+                        )
+                    } else {
+                        Image(systemName: "xmark")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    if isFinalizeCandidate {
+                        Rectangle()
+                            .strokeBorder(Color.cayenne, lineWidth: 3)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .allowsHitTesting(hasContent)
+            .accessibilityHint(hasContent ? "Shows this option full size" : "")
+
+            VStack {
+                HStack {
+                    EventWardrobeOptionLetterBadge(
+                        letter: letter,
+                        isSelected: isFinalizeCandidate,
+                        action: (isEventHost && hasContent)
+                            ? {
+                                reactionPickerOptionID = nil
+                                if let option { promptWearOption(option) }
+                            }
+                            : nil
+                    )
+                    Spacer(minLength: 0)
+                }
+                Spacer(minLength: 0)
+                if hasContent, let option {
+                    HStack(alignment: .bottom) {
+                        Spacer(minLength: 0)
+                        EventWardrobeOptionReactionControl(
+                            selected: localOptionReactions[option.objectID],
+                            isExpanded: reactionPickerOptionID == option.objectID,
+                            onToggleExpanded: {
+                                if reactionPickerOptionID == option.objectID {
+                                    reactionPickerOptionID = nil
+                                } else {
+                                    reactionPickerOptionID = option.objectID
+                                }
+                            },
+                            onSelect: { kind in
+                                if let kind {
+                                    localOptionReactions[option.objectID] = kind
+                                } else {
+                                    localOptionReactions.removeValue(forKey: option.objectID)
+                                }
+                                reactionPickerOptionID = nil
+                            }
+                        )
+                    }
+                }
+            }
         }
     }
 
     private var itemsHeroPage: some View {
-        Group {
-            if hasWardrobeContent {
-                EventSelectedItemsDisplayArea(
-                    thumbnails: selectedOutfits.map { .outfit($0) }
-                        + selectedItems.map { .item($0) },
-                    fillsEdgeToEdge: true
-                )
-            } else {
-                Text(usesPerDayWardrobe ? "No outfit for this day" : "No items or outfits")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var wornHeroPage: some View {
-        Group {
-            if let wornImage = firstWornHeroImage {
-                Image(uiImage: wornImage)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "person.crop.square.badge.camera")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                    Text("No worn photo")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+        ZStack {
+            Group {
+                if hasWardrobeContent {
+                    EventSelectedItemsDisplayArea(
+                        thumbnails: wearingThumbnails,
+                        fillsEdgeToEdge: true,
+                        prefersWornImage: heroSegment == .worn
+                    )
+                } else {
+                    Rectangle()
+                        .fill(Color(.secondarySystemBackground))
+                        .overlay {
+                            VStack(spacing: 10) {
+                                Image(systemName: "plus")
+                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 28, weight: .medium))
+                                Text("Tap to add an outfit or items from your closet")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard isEventHost else { return }
+                            navigationPath.append(
+                                CalendarRoute.editEvent(event.objectID.uriRepresentation().absoluteString)
+                            )
+                        }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
     }
 
     private var hasWardrobeContent: Bool {
         !selectedItems.isEmpty || !selectedOutfits.isEmpty
+    }
+
+    private var wearingThumbnails: [EventSelectedThumbnail] {
+        selectedOutfits.map { .outfit($0) } + selectedItems.map { .item($0) }
+    }
+
+    private var wearingHasWornImage: Bool {
+        wearingThumbnails.contains { $0.hasWornImage }
     }
 
     private var tripDayGridOverlay: some View {
@@ -463,7 +889,7 @@ struct EventDetailView: View {
                         Color(.systemBackground)
                         EventSelectedItemsDisplayArea(thumbnails: Array(thumbs.prefix(4)), fillsEdgeToEdge: true)
                     } else {
-                        Color(.systemBackground)
+                        Color(.secondarySystemBackground)
                     }
                     VStack {
                         Spacer()
@@ -511,7 +937,11 @@ struct EventDetailView: View {
         ZStack {
             Color(.systemBackground)
             if let thumb {
-                EventSelectedItemsDisplayArea(thumbnails: [thumb], fillsEdgeToEdge: true)
+                EventSelectedItemsDisplayArea(
+                    thumbnails: [thumb],
+                    fillsEdgeToEdge: true,
+                    prefersWornImage: heroSegment == .worn
+                )
             }
         }
         .aspectRatio(1, contentMode: .fit)
@@ -637,15 +1067,146 @@ struct EventDetailView: View {
         )
     }
 
-    private var heroEngagementRow: some View {
-        SocialEngagementActionsRow(
+    private var filledDecidingOptions: [EventWardrobeOption] {
+        wardrobeOptions.filter { EventWardrobeOptions.hasWardrobeContent($0) }
+    }
+
+    private var currentDecidingOption: EventWardrobeOption? {
+        guard filledDecidingOptions.indices.contains(decidingSingleOptionIndex) else { return nil }
+        return filledDecidingOptions[decidingSingleOptionIndex]
+    }
+
+    private var currentDecidingOptionHasWornImage: Bool {
+        guard let option = currentDecidingOption else { return false }
+        return EventWardrobeOptions.thumbnails(for: option).contains { $0.hasWornImage }
+    }
+
+    private var anyDecidingOptionHasWornImage: Bool {
+        filledDecidingOptions.contains { option in
+            EventWardrobeOptions.thumbnails(for: option).contains { $0.hasWornImage }
+        }
+    }
+
+    private func clampDecidingSingleOptionIndex() {
+        let count = filledDecidingOptions.count
+        if count == 0 {
+            decidingSingleOptionIndex = 0
+            if !isDecidingOptionsGridLayout {
+                isDecidingOptionsGridLayout = true
+            }
+            return
+        }
+        if decidingSingleOptionIndex >= count {
+            decidingSingleOptionIndex = count - 1
+        }
+    }
+
+    private var groupOverviewEngagementRow: some View {
+        let people = groupOverviewPeople
+        let showSingleChrome = !isGroupOverviewGridLayout
+        return SocialEngagementActionsRow(
             segmentSelection: $heroSegment,
             showsLikeButton: false,
             showsCalendarButton: false,
             showsShareButton: false,
             showsWornSegment: true,
+            showsSegmentPicker: true,
+            segmentPickerVisible: !isGroupOverviewGridLayout || anyGroupOverviewPersonHasWornImage,
+            disabledSegments: groupOverviewDisabledSegments,
+            isGridLayout: $isGroupOverviewGridLayout,
+            isGridLayoutEnabled: !people.isEmpty,
+            pageIndicatorCount: max(people.count, 0),
+            pageIndicatorSelection: $groupOverviewPersonIndex,
+            pageIndicatorsVisible: showSingleChrome && people.count > 1
+        )
+        .onChange(of: isGroupOverviewGridLayout) { _, isGrid in
+            reactionPickerOptionID = nil
+            heroSegment = .tshirt
+            if !isGrid {
+                clampGroupOverviewPersonIndex()
+            }
+        }
+        .onChange(of: anyGroupOverviewPersonHasWornImage) { _, hasWorn in
+            if !hasWorn, heroSegment == .worn {
+                heroSegment = .tshirt
+            }
+        }
+        .onChange(of: groupOverviewPersonIndex) { _, _ in
+            reactionPickerOptionID = nil
+            if heroSegment == .worn, !currentGroupOverviewPersonHasWornImage {
+                heroSegment = .tshirt
+            }
+        }
+    }
+
+    private func clampGroupOverviewPersonIndex() {
+        let count = groupOverviewPeople.count
+        if count == 0 {
+            groupOverviewPersonIndex = 0
+            if !isGroupOverviewGridLayout {
+                isGroupOverviewGridLayout = true
+            }
+            return
+        }
+        if groupOverviewPersonIndex >= count {
+            groupOverviewPersonIndex = count - 1
+        }
+        if groupOverviewPersonIndex < 0 {
+            groupOverviewPersonIndex = 0
+        }
+    }
+
+    /// Own look only until co-guest wardrobe RPC ships. Pending invitees have no look.
+    private func groupOverviewPersonHasWornImage(_ person: EventGroupOverviewPerson) -> Bool {
+        guard !person.isPending, person.userId == authSession.userId else { return false }
+        if !wearingThumbnails.isEmpty {
+            return wearingHasWornImage
+        }
+        if !ownDecidingOptionsForOverview.isEmpty {
+            return anyDecidingOptionHasWornImage
+        }
+        return false
+    }
+
+    private var anyGroupOverviewPersonHasWornImage: Bool {
+        groupOverviewPeople.contains { groupOverviewPersonHasWornImage($0) }
+    }
+
+    private var currentGroupOverviewPersonHasWornImage: Bool {
+        let people = groupOverviewPeople
+        guard people.indices.contains(groupOverviewPersonIndex) else { return false }
+        return groupOverviewPersonHasWornImage(people[groupOverviewPersonIndex])
+    }
+
+    private var groupOverviewDisabledSegments: Set<SocialEngagementToolbarSegment> {
+        if isGroupOverviewGridLayout {
+            return anyGroupOverviewPersonHasWornImage ? [] : [.worn]
+        }
+        return currentGroupOverviewPersonHasWornImage ? [] : [.worn]
+    }
+
+    private var heroEngagementRow: some View {
+        let isDeciding = wardrobeIntentMode == .deciding
+        let showDecidingSingleChrome = isDeciding && !isDecidingOptionsGridLayout
+        let wearingSelectionGrid = !isDeciding && isWardrobeGridLayout && !usesPerDayWardrobe
+        return SocialEngagementActionsRow(
+            segmentSelection: $heroSegment,
+            showsLikeButton: false,
+            showsCalendarButton: false,
+            showsShareButton: false,
+            showsWornSegment: true,
+            showsSegmentPicker: true,
+            segmentPickerVisible: isDeciding
+                ? (!isDecidingOptionsGridLayout || anyDecidingOptionHasWornImage)
+                : (!wearingSelectionGrid || wearingHasWornImage),
             disabledSegments: heroDisabledSegments,
-            isGridLayout: $isWardrobeGridLayout
+            isGridLayout: isDeciding ? $isDecidingOptionsGridLayout : $isWardrobeGridLayout,
+            isGridLayoutEnabled: isDeciding
+                ? !filledDecidingOptions.isEmpty
+                : false,
+            pageIndicatorCount: isDeciding ? max(filledDecidingOptions.count, 0) : 0,
+            pageIndicatorSelection: isDeciding ? $decidingSingleOptionIndex : nil,
+            pageIndicatorsVisible: showDecidingSingleChrome && filledDecidingOptions.count > 1
         )
         .onChange(of: isWardrobeGridLayout) { _, isGrid in
             if isGrid {
@@ -655,20 +1216,37 @@ struct EventDetailView: View {
                 }
             }
         }
-    }
-
-    /// Worn stays visible in grid at-a-glance but cannot be selected.
-    private var heroDisabledSegments: Set<SocialEngagementToolbarSegment> {
-        isWardrobeGridLayout ? [.worn] : []
-    }
-
-    private var firstWornHeroImage: UIImage? {
-        for outfit in selectedOutfits {
-            if let data = outfit.wornImage, let image = UIImage(data: data) {
-                return image
+        .onChange(of: isDecidingOptionsGridLayout) { _, isGrid in
+            reactionPickerOptionID = nil
+            heroSegment = .tshirt
+            if !isGrid {
+                clampDecidingSingleOptionIndex()
             }
         }
-        return nil
+        .onChange(of: anyDecidingOptionHasWornImage) { _, hasWorn in
+            if !hasWorn, heroSegment == .worn, wardrobeIntentMode == .deciding {
+                heroSegment = .tshirt
+            }
+        }
+        .onChange(of: wearingHasWornImage) { _, hasWorn in
+            if !hasWorn, heroSegment == .worn, wardrobeIntentMode == .wearing {
+                heroSegment = .tshirt
+            }
+        }
+    }
+
+    /// Worn enabled when the current wardrobe has worn photos (same rule as deciding).
+    /// Trip-day at-a-glance grid keeps worn disabled.
+    private var heroDisabledSegments: Set<SocialEngagementToolbarSegment> {
+        if wardrobeIntentMode == .deciding {
+            if isDecidingOptionsGridLayout {
+                return anyDecidingOptionHasWornImage ? [] : [.worn]
+            }
+            return currentDecidingOptionHasWornImage ? [] : [.worn]
+        }
+        if usesPerDayWardrobe && isWardrobeGridLayout { return [.worn] }
+        if !hasWardrobeContent { return [.worn] }
+        return wearingHasWornImage ? [] : [.worn]
     }
 
     private var currentUserProfile: UserProfile? {
@@ -732,6 +1310,30 @@ struct EventDetailView: View {
         }
     }
 
+    private var inviteParticipantsRow: some View {
+        Button {
+            showParticipantsSheet = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "person.badge.plus")
+                    .foregroundColor(.gray)
+                    .frame(width: 22)
+                Text("Invite")
+                    .foregroundColor(.primary)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .foregroundColor(.gray)
+                    .font(.caption)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(attributeRowInsets)
+        .listRowSeparator(.hidden)
+        .accessibilityLabel("Invites")
+    }
+
     private var privacyRow: some View {
         HStack(alignment: .center, spacing: 8) {
             Text("Profile Visibility")
@@ -768,6 +1370,46 @@ struct EventDetailView: View {
         } catch {
             print("⚠️ Could not load event participants: \(error.localizedDescription)")
         }
+    }
+
+    @MainActor
+    private func ensureEventIdForInvite() async throws -> UUID {
+        guard let eventId = event.id else {
+            throw NSError(
+                domain: "EventDetailView",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "This event is missing an id."]
+            )
+        }
+        return eventId
+    }
+
+    private var finalizeOptionAlertTitle: String {
+        guard let option = optionPendingFinalize else { return "Wear this?" }
+        let letter = EventWardrobeOptions.optionLetter(for: option, among: wardrobeOptions)
+        return "Wear Option \(letter)?"
+    }
+
+    private func promptWearOption(_ option: EventWardrobeOption) {
+        guard EventWardrobeOptions.hasWardrobeContent(option) else { return }
+        optionPendingFinalize = option
+        showFinalizeOptionConfirm = true
+    }
+
+    private func finalizeWardrobeOption(_ option: EventWardrobeOption) {
+        guard let target = option.event ?? wardrobeSourceEvent else { return }
+        EventWardrobeOptions.finalize(option: option, onto: target, in: viewContext)
+        do {
+            try viewContext.save()
+            SyncService.shared.syncEventIfNeeded(target)
+        } catch {
+            print("Failed to finalize wardrobe option: \(error)")
+        }
+        wardrobeIntentMode = .wearing
+        optionPendingFinalize = nil
+        localOptionReactions.removeAll()
+        reactionPickerOptionID = nil
+        notesRefreshToken = UUID()
     }
 
     private func detailFieldRow(

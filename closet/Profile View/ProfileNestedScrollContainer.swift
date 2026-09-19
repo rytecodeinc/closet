@@ -23,12 +23,15 @@ struct ProfileNestedScrollContainer<Header: View, Sticky: View, Items: View, Out
     var snapsHeaderCollapse: Bool = false
     /// Sticky search session — capture offsets on activate, restore on Cancel / dismiss.
     var searchSessionActive: Bool = false
+    /// When false, horizontal Items/Outfits paging is disabled (e.g. profile CALENDAR tab).
+    var isPagingEnabled: Bool = true
 
     func makeUIViewController(context: Context) -> ProfileNestedScrollViewController {
         let vc = ProfileNestedScrollViewController()
         vc.selectedTab = selectedTab
         vc.onRefresh = onRefresh
         vc.snapsHeaderCollapse = snapsHeaderCollapse
+        vc.isPagingEnabled = isPagingEnabled
         vc.onSelectedTabChange = { tab in
             if selectedTab != tab {
                 selectedTab = tab
@@ -47,6 +50,7 @@ struct ProfileNestedScrollContainer<Header: View, Sticky: View, Items: View, Out
     func updateUIViewController(_ uiViewController: ProfileNestedScrollViewController, context: Context) {
         uiViewController.onRefresh = onRefresh
         uiViewController.snapsHeaderCollapse = snapsHeaderCollapse
+        uiViewController.isPagingEnabled = isPagingEnabled
         uiViewController.onSelectedTabChange = { tab in
             if selectedTab != tab {
                 selectedTab = tab
@@ -89,6 +93,13 @@ final class ProfileNestedScrollViewController: UIViewController {
     var onRefresh: (() async -> Void)?
     /// Other-user profile: snap header like a vertical page (expanded ↔ collapsed only).
     var snapsHeaderCollapse: Bool = false
+    /// When false, disable horizontal swipe between Items/Outfits pages.
+    var isPagingEnabled: Bool = true {
+        didSet {
+            guard isPagingEnabled != oldValue else { return }
+            applyPagingEnabled()
+        }
+    }
 
     private let outerScrollView = UIScrollView()
     private let contentStack = UIStackView()
@@ -203,6 +214,7 @@ final class ProfileNestedScrollViewController: UIViewController {
         pageViewController.didMove(toParent: self)
         pageViewController.dataSource = self
         pageViewController.delegate = self
+        applyPagingEnabled()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -244,9 +256,14 @@ final class ProfileNestedScrollViewController: UIViewController {
     ) {
         headerHost?.rootView = AnyView(header)
         stickyHost?.rootView = AnyView(sticky)
+        stickyHost?.view.invalidateIntrinsicContentSize()
         itemsHost?.rootView = AnyView(itemsPage)
         outfitsHost?.rootView = AnyView(outfitsPage)
+        // Remeasure immediately so calendar↔wardrobe sticky collapse doesn't wait a frame.
         view.setNeedsLayout()
+        view.layoutIfNeeded()
+        refreshMeasuredHeights()
+        updatePagerHeightConstraint()
     }
 
     func setSelectedTab(_ tab: String, animated: Bool) {
@@ -267,6 +284,16 @@ final class ProfileNestedScrollViewController: UIViewController {
         didScheduleScrollDiscovery = false
         discoverChildScrollViewsIfNeeded()
         ensureNavigationBarVisible(animated: false)
+    }
+
+    private func applyPagingEnabled() {
+        pageViewController.dataSource = isPagingEnabled ? self : nil
+        if let pageScroll = pageViewController.view.subviews.first(where: { $0 is UIScrollView }) as? UIScrollView {
+            pageScroll.isScrollEnabled = isPagingEnabled
+        }
+        if !isPagingEnabled, selectedTab != "Items" {
+            setSelectedTab("Items", animated: false)
+        }
     }
 
     @objc private func handlePullToRefresh() {
@@ -386,6 +413,7 @@ final class ProfileNestedScrollViewController: UIViewController {
 
     private func refreshMeasuredHeights() {
         headerHost?.view.layoutIfNeeded()
+        stickyHost?.view.invalidateIntrinsicContentSize()
         stickyHost?.view.layoutIfNeeded()
         let width = max(view.bounds.width, 1)
         let newHeader = headerHost?.view.systemLayoutSizeFitting(
@@ -399,7 +427,15 @@ final class ProfileNestedScrollViewController: UIViewController {
             verticalFittingPriority: .fittingSizeLevel
         ).height ?? stickyContainer.bounds.height
         if newHeader > 1 { headerHeight = newHeader }
-        if newSticky > 1 { stickyHeight = newSticky }
+        // Allow sticky → 0 when calendar (or empty) clears wardrobe chrome; previously
+        // `> 1` left the last wardrobe sticky height reserved as white space.
+        let collapsedSticky = newSticky <= 1
+        stickyHeight = collapsedSticky ? 0 : newSticky
+        // UIStackView ignores hidden arranged subviews — required because UIHostingController
+        // often won't shrink to zero after swapping away wardrobe sticky content.
+        if stickyContainer.isHidden != collapsedSticky {
+            stickyContainer.isHidden = collapsedSticky
+        }
     }
 
     private func updatePagerHeightConstraint() {

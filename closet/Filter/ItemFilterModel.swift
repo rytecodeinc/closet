@@ -198,18 +198,32 @@ class ItemFilterModel: ObservableObject {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// OR match on name, brand, category, subcategory, colors, tags (AND-combined with other filters).
+    /// AND across whitespace tokens; each token OR-matches name, brand, category, subcategory, colors, tags.
     static func itemSearchPredicate(query: String) -> NSPredicate? {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return NSCompoundPredicate(orPredicateWithSubpredicates: [
-            NSPredicate(format: "name CONTAINS[cd] %@", trimmed),
-            NSPredicate(format: "brand.name CONTAINS[cd] %@", trimmed),
-            NSPredicate(format: "category.name CONTAINS[cd] %@", trimmed),
-            NSPredicate(format: "subcategory.name CONTAINS[cd] %@", trimmed),
-            NSPredicate(format: "ANY colors.name CONTAINS[cd] %@", trimmed),
-            NSPredicate(format: "ANY tags.name CONTAINS[cd] %@", trimmed)
-        ])
+        let tokens = searchTokens(from: query)
+        guard !tokens.isEmpty else { return nil }
+        let perToken = tokens.map { token in
+            NSCompoundPredicate(orPredicateWithSubpredicates: [
+                NSPredicate(format: "name CONTAINS[cd] %@", token),
+                NSPredicate(format: "brand.name CONTAINS[cd] %@", token),
+                NSPredicate(format: "category.name CONTAINS[cd] %@", token),
+                NSPredicate(format: "subcategory.name CONTAINS[cd] %@", token),
+                NSPredicate(format: "ANY colors.name CONTAINS[cd] %@", token),
+                NSPredicate(format: "ANY tags.name CONTAINS[cd] %@", token)
+            ])
+        }
+        return perToken.count == 1
+            ? perToken[0]
+            : NSCompoundPredicate(andPredicateWithSubpredicates: perToken)
+    }
+
+    /// Whitespace-split tokens; empty fragments dropped (extra spaces collapse).
+    static func searchTokens(from query: String) -> [String] {
+        query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     /// Non-default wardrobes chosen in the filter sheet (same closet/wishlist type).
