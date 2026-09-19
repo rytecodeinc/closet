@@ -33,6 +33,8 @@ enum ItemGridFilterRoute: Hashable {
     case outfitFilter
     case addItem
     case addItemQueued
+    /// Share extension / deep link → `ItemAddView` with URL or image from `DeepLinkRouter`.
+    case addItemFromShare
     /// Outfits tab + — `sessionID` keeps each push identity stable (like OutfitAddView).
     case addOutfit(sessionID: UUID)
     /// Item grid / paired-item / outfit-item → `ItemDetailView`.
@@ -61,5 +63,6 @@ enum ItemFilterAttributeRoute: Hashable {
 /// Pushed from `OutfitFilterView` onto the same path.
 enum OutfitFilterAttributeRoute: Hashable {
     case category
+    case seasons
     case tags
 }

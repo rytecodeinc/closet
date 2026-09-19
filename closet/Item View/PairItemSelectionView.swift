@@ -8,13 +8,23 @@
 import SwiftUI
 import CoreData
 
+/// Top-level sheet mode when an item already has pairs.
+enum PairItemsSheetTab: String, CaseIterable {
+    case paired = "Paired"
+    case wardrobe = "Wardrobe"
+}
+
 struct PairItemSelectionView: View {
     @ObservedObject var item: Item
     @Binding var pairSourceSegment: PairSourceSegment
     var dismissesSheetOnSuccess: Bool = true
+    var allowsUnpair: Bool = true
     var onUnpairComplete: (() -> Void)? = nil
     var onPairSuccess: (() -> Void)? = nil
-    var onShowPairedItems: (() -> Void)? = nil
+    var onSelectPairedItem: ((Item) -> Void)? = nil
+    /// When non-nil and item has pairs, open on Paired (default) or Wardrobe.
+    var initialSheetTab: PairItemsSheetTab? = .paired
+
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var authSession: AuthSession
@@ -28,6 +38,10 @@ struct PairItemSelectionView: View {
     @State private var showFilter = false
     @State private var showWardrobeSelection = false
     @State private var isSearchActive = false
+    @State private var didInitializeSession = false
+    @State private var sheetTab: PairItemsSheetTab = .wardrobe
+    @State private var itemToUnpair: Item?
+    @State private var showUnpairConfirmation = false
     @FocusState private var isSearchFocused: Bool
     @State private var searchDebounceTask: Task<Void, Never>?
 
@@ -44,15 +58,11 @@ struct PairItemSelectionView: View {
         GridItem(.flexible(), spacing: 2)
     ]
 
-    private var isWishlistItem: Bool {
-        (item.wardrobes as? Set<Wardrobe>)?.contains { $0.type?.lowercased() == "wishlist" } ?? false
-    }
-
     private var targetWardrobeType: String {
-        if isWishlistItem {
-            return pairSourceSegment == .wishlist ? "wishlist" : "closet"
+        if let selected = selectedWardrobe {
+            return (selected.type ?? "").lowercased() == "wishlist" ? "wishlist" : "closet"
         }
-        return "closet"
+        return pairSourceSegment == .wishlist ? "wishlist" : "closet"
     }
 
     private var filterKey: String {
@@ -79,11 +89,11 @@ struct PairItemSelectionView: View {
         if hasActiveItemFilters {
             return "No matching items"
         }
-        if currentSegmentPairedCount > 0 && pairableItems.isEmpty {
-            return "No more items to pair"
+        if isSelectedWardrobeEmpty {
+            return "No items"
         }
-        if currentSegmentPairedCount == 0 {
-            return targetWardrobeType == "wishlist" ? "No wishlist pairs yet" : "No closet pairs yet"
+        if visiblePairedItemCount > 0 && pairableItems.isEmpty {
+            return "No more items to pair"
         }
         return targetWardrobeType == "wishlist" ? "No wishlist items yet" : "No closet items yet"
     }
@@ -92,17 +102,27 @@ struct PairItemSelectionView: View {
         if hasActiveItemFilters {
             return "Try adjusting your filters or search."
         }
-        if currentSegmentPairedCount > 0 && pairableItems.isEmpty {
-            return "View paired items to manage existing pairs."
+        if isSelectedWardrobeEmpty {
+            return "This wardrobe doesn’t have any items yet."
         }
-        if currentSegmentPairedCount == 0 {
-            return targetWardrobeType == "wishlist"
-                ? "This item doesn't have any wishlist pairs yet."
-                : "This item doesn't have any closet pairs yet."
+        if visiblePairedItemCount > 0 && pairableItems.isEmpty {
+            return "Switch to Paired to manage existing pairs."
         }
         return targetWardrobeType == "wishlist"
             ? "Add items to your wishlist to pair them."
             : "Add items to your closet to pair them."
+    }
+
+    /// True when the selected wardrobe has no non-draft items (ignores pair/filter results).
+    private var isSelectedWardrobeEmpty: Bool {
+        guard let wardrobe = selectedWardrobe,
+              let userId = authSession.userId?.uuidString else { return false }
+        let set = wardrobe.items as? Set<Item> ?? []
+        return !set.contains { candidate in
+            candidate.userId == userId
+                && candidate.value(forKey: "isDraft") as? Bool != true
+                && candidate.value(forKey: "isSoftDeleted") as? Bool != true
+        }
     }
 
     private var hasActiveItemFilters: Bool {
@@ -124,31 +144,37 @@ struct PairItemSelectionView: View {
             || !filterModel.selectedWardrobes.isEmpty
     }
 
-    private var currentSegmentPairedCount: Int {
-        guard let pairedItemsSet = item.pairedItems as? Set<Item> else { return 0 }
-        return pairedItemsSet.filter { paired in
-            paired.isSoftDeleted != true && pairedItemMatchesTargetWardrobe(paired)
-        }.count
+    private var visiblePairedItemCount: Int {
+        sortedPairedItems.count
     }
 
-    private var visiblePairedItemCount: Int {
-        guard let pairedItemsSet = item.pairedItems as? Set<Item> else { return 0 }
-        return pairedItemsSet.filter { $0.isSoftDeleted != true }.count
+    private var sortedPairedItems: [Item] {
+        guard let pairedItemsSet = item.pairedItems as? Set<Item> else { return [] }
+        let visible = pairedItemsSet.filter { $0.isSoftDeleted != true }
+        return Array(visible).sorted { item1, item2 in
+            let date1 = item1.updatedAt ?? Date.distantPast
+            let date2 = item2.updatedAt ?? Date.distantPast
+            if date1 != date2 { return date1 < date2 }
+            let created1 = item1.createdAt ?? Date.distantPast
+            let created2 = item2.createdAt ?? Date.distantPast
+            if created1 != created2 { return created1 < created2 }
+            let id1 = item1.id?.uuidString ?? ""
+            let id2 = item2.id?.uuidString ?? ""
+            return id1 < id2
+        }
     }
 
     private var pairedItemObjectIDs: Set<NSManagedObjectID> {
-        guard let pairedItemsSet = item.pairedItems as? Set<Item> else { return [] }
-        return Set(
-            pairedItemsSet
-                .filter { $0.isSoftDeleted != true }
-                .map(\.objectID)
-        )
+        Set(sortedPairedItems.map(\.objectID))
     }
 
-    private func pairedItemMatchesTargetWardrobe(_ pairedItem: Item) -> Bool {
-        let isWishlist = (pairedItem.wardrobes as? Set<Wardrobe>)?
-            .contains { $0.type?.lowercased() == "wishlist" } ?? false
-        return targetWardrobeType == "wishlist" ? isWishlist : !isWishlist
+    /// Curated tab only when there are already-paired items and this sheet can add more.
+    private var showsSheetTabPicker: Bool {
+        visiblePairedItemCount > 0
+    }
+
+    private var isBrowsingWardrobe: Bool {
+        !showsSheetTabPicker || sheetTab == .wardrobe
     }
 
     var body: some View {
@@ -162,11 +188,26 @@ struct PairItemSelectionView: View {
             }
         }
         .onAppear {
+            guard !didInitializeSession else { return }
+            didInitializeSession = true
             resetFiltersForNewSession()
+            applyInitialSheetTab()
+            fetchPairableItems()
+        }
+        .onChange(of: visiblePairedItemCount) { _, count in
+            if count == 0 {
+                sheetTab = .wardrobe
+            }
             fetchPairableItems()
         }
         .onChange(of: pairSourceSegment) { _, _ in
-            selectedWardrobe = nil
+            let targetType = pairSourceSegment == .wishlist ? "wishlist" : "closet"
+            if let selected = selectedWardrobe,
+               (selected.type ?? "").lowercased() == targetType {
+                // Keep the wardrobe chosen in the picker for this segment.
+            } else {
+                selectedWardrobe = nil
+            }
             fetchPairableItems()
         }
         .onChange(of: filterKey) { _, _ in
@@ -178,10 +219,14 @@ struct PairItemSelectionView: View {
         .onChange(of: filterModel.searchQuery) { _, _ in
             scheduleDebouncedFetch()
         }
-        .onChange(of: selectedWardrobe) { _, _ in
-            fetchPairableItems()
-        }
-        .onChange(of: visiblePairedItemCount) { _, _ in
+        .onChange(of: selectedWardrobe) { _, wardrobe in
+            if let wardrobe {
+                let segment: PairSourceSegment =
+                    (wardrobe.type ?? "").lowercased() == "wishlist" ? .wishlist : .closet
+                if pairSourceSegment != segment {
+                    pairSourceSegment = segment
+                }
+            }
             fetchPairableItems()
         }
         .modifier(PairItemSelectionPresentationModifier(appliesDetents: dismissesSheetOnSuccess))
@@ -199,145 +244,89 @@ struct PairItemSelectionView: View {
                 Text(pairConfirmationMessage(with: itemToPair))
             }
         }
+        .alert("Unpair Item", isPresented: $showUnpairConfirmation) {
+            Button("Cancel", role: .cancel) {
+                itemToUnpair = nil
+            }
+            Button("Unpair", role: .destructive) {
+                if let itemToUnpair {
+                    unpairItem(itemToUnpair)
+                }
+            }
+        } message: {
+            if let itemToUnpair {
+                Text(
+                    "Remove the pairing between \"\(itemDisplayName(item))\" and \"\(itemDisplayName(itemToUnpair))\"?"
+                )
+            }
+        }
     }
 
     private var pairSelectionContent: some View {
         VStack(spacing: 0) {
-            pairSelectionHeader
-            pairSelectionActionsBar
+            if showsSheetTabPicker {
+                sheetTabPicker
+            }
 
-            if pairableItems.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "tshirt")
-                        .font(.system(size: 40))
-                        .foregroundColor(.secondary)
-                    Text(emptyStateTitle)
-                        .font(.headline)
-                        .foregroundColor(.secondary)
-                    Text(emptyStateMessage)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding()
-                Spacer()
+            if isBrowsingWardrobe {
+                pairSelectionHeader
+                pairSelectionActionsBar
+                wardrobeBrowseContent
             } else {
-                ScrollView {
-                    LazyVGrid(columns: gridColumns, spacing: 2) {
-                        ForEach(pairableItems, id: \.objectID) { candidate in
-                            if candidate.objectID != item.objectID {
-                                Button {
-                                    itemToPair = candidate
-                                    showPairConfirmation = true
-                                } label: {
-                                    ItemView(item: candidate)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 2)
-                }
+                pairedItemsContent
             }
         }
-        .navigationDestination(isPresented: $showFilter) {
-            ItemFilterView(
-                filterModel: filterModel,
-                tabBarHideState: tabBarHideState,
-                wardrobeType: targetWardrobeType,
-                selectedWardrobe: selectedWardrobe
-            )
+        // Sheets (not nested `navigationDestination(isPresented:)`) — Pair lives in a
+        // `NavigationStack` / sheet; nested isPresented freezes wardrobe/filter (same as Outfit items).
+        .sheet(isPresented: $showFilter) {
+            NavigationStack {
+                ItemFilterView(
+                    filterModel: filterModel,
+                    tabBarHideState: tabBarHideState,
+                    wardrobeType: targetWardrobeType,
+                    selectedWardrobe: selectedWardrobe
+                )
+            }
         }
-        .navigationDestination(isPresented: $showWardrobeSelection) {
+        .sheet(isPresented: $showWardrobeSelection) {
             SingleWardrobeSelectionView(
                 selectedWardrobe: $selectedWardrobe,
-                wardrobeType: targetWardrobeType
+                wardrobeType: targetWardrobeType,
+                showsClosetWishlistPicker: true
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
+        .onChange(of: showFilter) { _, isShowing in
+            if !isShowing {
+                fetchPairableItems()
+            }
+        }
+    }
+
+    private var sheetTabPicker: some View {
+        Picker("", selection: $sheetTab) {
+            ForEach(PairItemsSheetTab.allCases, id: \.self) { tab in
+                Text(tab.rawValue).tag(tab)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal)
+        .padding(.top, 20)
+        .padding(.bottom)
+        .background(Color(UIColor.secondarySystemBackground))
     }
 
     private var pairSheetWardrobeTitle: String {
         selectedWardrobe?.name ?? (targetWardrobeType == "wishlist" ? "Select Wishlist" : "Select Closet")
     }
 
-    @ViewBuilder
     private var pairSelectionHeader: some View {
-        if isWishlistItem {
-            pairSelectionPanel(showsItemTypeMenu: true)
-        } else {
-            pairSelectionPanel(showsItemTypeMenu: false)
-        }
-    }
-
-    @ViewBuilder
-    private func pairSelectionPanel(showsItemTypeMenu: Bool) -> some View {
-        if onShowPairedItems != nil, showsItemTypeMenu {
-            SelectionPanelHeader(
-                title: pairSheetWardrobeTitle,
-                onTitleTap: { showWardrobeSelection = true },
-                actionPlacement: .barAboveTitle,
-                leading: { pairSourceMenuPicker },
-                trailing: { pairSelectionHeaderTrailing }
-            )
-        } else if onShowPairedItems != nil {
-            SelectionPanelHeader(
-                title: pairSheetWardrobeTitle,
-                onTitleTap: { showWardrobeSelection = true },
-                actionPlacement: .barAboveTitle,
-                leading: { EmptyView() },
-                trailing: { pairSelectionHeaderTrailing }
-            )
-        } else if showsItemTypeMenu {
-            SelectionPanelHeader(
-                title: pairSheetWardrobeTitle,
-                onTitleTap: { showWardrobeSelection = true },
-                actionPlacement: .barAboveTitle,
-                leading: { pairSourceMenuPicker },
-                trailing: { EmptyView() }
-            )
-        } else {
-            SelectionPanelHeader(
-                title: pairSheetWardrobeTitle,
-                onTitleTap: { showWardrobeSelection = true }
-            )
-        }
-    }
-
-    private var pairSourceMenuPicker: some View {
-        Menu {
-            Picker("Item Type", selection: $pairSourceSegment) {
-                ForEach(PairSourceSegment.allCases, id: \.self) { segment in
-                    Text(segment.rawValue).tag(segment)
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(pairSourceSegment.rawValue)
-                    .font(.subheadline.weight(.semibold))
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption.weight(.semibold))
-            }
-            .foregroundStyle(.primary)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Item type, \(pairSourceSegment.rawValue)")
-    }
-
-    @ViewBuilder
-    private var pairSelectionHeaderTrailing: some View {
-        if let onShowPairedItems {
-            Button(action: onShowPairedItems) {
-                HStack(spacing: 4) {
-                    Image(systemName: "pencil")
-                    Text("View Pairs")
-                }
-                .font(.subheadline)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("View pairs")
-        }
+        SelectionPanelHeader(
+            title: pairSheetWardrobeTitle,
+            onTitleTap: { showWardrobeSelection = true }
+        )
     }
 
     private var pairSelectionActionsBar: some View {
@@ -351,6 +340,96 @@ struct PairItemSelectionView: View {
             activeFilterCount: filterModel.activeFilterCount,
             backgroundColor: Color(UIColor.secondarySystemBackground)
         )
+    }
+
+    @ViewBuilder
+    private var wardrobeBrowseContent: some View {
+        if pairableItems.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "tshirt")
+                    .font(.system(size: 40))
+                    .foregroundColor(.secondary)
+                Text(emptyStateTitle)
+                    .font(.headline)
+                    .foregroundColor(.secondary)
+                Text(emptyStateMessage)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding()
+            Spacer()
+        } else {
+            ScrollView {
+                LazyVGrid(columns: gridColumns, spacing: 2) {
+                    ForEach(pairableItems, id: \.objectID) { candidate in
+                        if candidate.objectID != item.objectID {
+                            Button {
+                                itemToPair = candidate
+                                showPairConfirmation = true
+                            } label: {
+                                ItemView(item: candidate)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pairedItemsContent: some View {
+        if sortedPairedItems.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "link")
+                    .font(.system(size: 40))
+                    .foregroundColor(.secondary)
+                Text("No paired items")
+                    .font(.headline)
+                    .foregroundColor(.secondary)
+                Text("Switch to Wardrobe to pair items.")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVGrid(columns: gridColumns, spacing: 2) {
+                    ForEach(sortedPairedItems, id: \.objectID) { pairedItem in
+                        ZStack(alignment: .topTrailing) {
+                            Button {
+                                onSelectPairedItem?(pairedItem)
+                            } label: {
+                                ItemView(item: pairedItem, showsFavoriteOverlay: allowsUnpair)
+                            }
+                            .buttonStyle(.plain)
+
+                            if allowsUnpair {
+                                GridItemRemoveButton(
+                                    accessibilityLabel: "Unpair item"
+                                ) {
+                                    itemToUnpair = pairedItem
+                                    showUnpairConfirmation = true
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+        }
+    }
+
+    private func applyInitialSheetTab() {
+        guard showsSheetTabPicker else {
+            sheetTab = .wardrobe
+            return
+        }
+        sheetTab = initialSheetTab ?? .paired
     }
 
     private func scheduleDebouncedFetch() {
@@ -383,6 +462,11 @@ struct PairItemSelectionView: View {
 
     private func trimmedItemName(_ item: Item) -> String {
         (item.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func itemDisplayName(_ item: Item) -> String {
+        let trimmed = trimmedItemName(item)
+        return trimmed.isEmpty ? "Untitled Item" : trimmed
     }
 
     private func pairConfirmationMessage(with other: Item) -> String {
@@ -430,6 +514,31 @@ struct PairItemSelectionView: View {
             }
         } catch {
             print("❌ Failed to save paired item: \(error)")
+        }
+    }
+
+    private func unpairItem(_ itemToRemove: Item) {
+        var currentPairedItems = item.pairedItems as? Set<Item> ?? []
+        currentPairedItems.remove(itemToRemove)
+        item.pairedItems = currentPairedItems as NSSet
+
+        var otherItemPairedItems = itemToRemove.pairedItems as? Set<Item> ?? []
+        otherItemPairedItems.remove(item)
+        itemToRemove.pairedItems = otherItemPairedItems as NSSet
+
+        do {
+            setUpdatedAt(item)
+            setUpdatedAt(itemToRemove)
+
+            try viewContext.save()
+
+            SyncService.shared.syncItemIfNeeded(item)
+            SyncService.shared.syncItemIfNeeded(itemToRemove)
+
+            itemToUnpair = nil
+            onUnpairComplete?()
+        } catch {
+            print("❌ Failed to un-pair item: \(error)")
         }
     }
 

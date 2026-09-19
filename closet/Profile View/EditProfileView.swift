@@ -23,6 +23,13 @@ struct EditProfileView: View {
     @State private var baselineUsername = ""
     @State private var draftDisplayName = ""
     @State private var baselineDisplayName = ""
+    @State private var draftBirthdayMonth = 6
+    @State private var draftBirthdayDay = 13
+    @State private var baselineBirthdayMonth = 6
+    @State private var baselineBirthdayDay = 13
+    /// False when profile has no birthday yet (picker still shows a default month/day).
+    @State private var draftBirthdayIsSet = false
+    @State private var baselineBirthdayIsSet = false
 
     @State private var isPhotoActionDialogPresented = false
     @State private var isLibraryPickerPresented = false
@@ -49,10 +56,18 @@ struct EditProfileView: View {
         let trimmedDraft = draftDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedBaseline = baselineDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayDirty = trimmedDraft != trimmedBaseline
-        guard canEditUsername else { return displayDirty }
+        let birthdayDirty =
+            draftBirthdayIsSet != baselineBirthdayIsSet
+            || draftBirthdayMonth != baselineBirthdayMonth
+            || draftBirthdayDay != baselineBirthdayDay
+        guard canEditUsername else { return displayDirty || birthdayDirty }
         let trimmedUsername = draftUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedUsernameBaseline = baselineUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        return displayDirty || trimmedUsername != trimmedUsernameBaseline
+        return displayDirty || birthdayDirty || trimmedUsername != trimmedUsernameBaseline
+    }
+
+    private var birthdayDaysInDraftMonth: Int {
+        ProfileBirthdayFormatting.daysInMonth(draftBirthdayMonth)
     }
 
     /// See UsernameChangePolicy / username-change-cooldown-deferred.mdc
@@ -106,6 +121,52 @@ struct EditProfileView: View {
                     .autocorrectionDisabled(false)
             } header: {
                 sectionHeader("DISPLAY NAME")
+            }
+
+            Section {
+                HStack(spacing: 0) {
+                    Picker("Month", selection: $draftBirthdayMonth) {
+                        ForEach(1...12, id: \.self) { month in
+                            Text(ProfileBirthdayFormatting.monthSymbol(for: month)).tag(month)
+                        }
+                    }
+                    .pickerStyle(.wheel)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+
+                    Picker("Day", selection: $draftBirthdayDay) {
+                        ForEach(1...birthdayDaysInDraftMonth, id: \.self) { day in
+                            Text("\(day)").tag(day)
+                        }
+                    }
+                    .pickerStyle(.wheel)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                }
+                .frame(height: 132)
+                .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                .onChange(of: draftBirthdayMonth) { _, newMonth in
+                    let maxDay = ProfileBirthdayFormatting.daysInMonth(newMonth)
+                    if draftBirthdayDay > maxDay {
+                        draftBirthdayDay = maxDay
+                    }
+                    draftBirthdayIsSet = true
+                }
+                .onChange(of: draftBirthdayDay) { _, _ in
+                    draftBirthdayIsSet = true
+                }
+
+                if draftBirthdayIsSet || baselineBirthdayIsSet {
+                    Button("Clear Birthday", role: .destructive) {
+                        draftBirthdayMonth = 6
+                        draftBirthdayDay = 13
+                        draftBirthdayIsSet = false
+                    }
+                }
+            } header: {
+                sectionHeader("BIRTHDAY")
+            } footer: {
+                Text("Month and day only.")
             }
 
             Section {
@@ -283,6 +344,23 @@ struct EditProfileView: View {
         let name = userProfile?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         draftDisplayName = name
         baselineDisplayName = name
+
+        if let birthday = userProfile?.birthday {
+            let parts = ProfileBirthdayFormatting.monthAndDay(from: birthday)
+            draftBirthdayMonth = parts.month
+            draftBirthdayDay = parts.day
+            baselineBirthdayMonth = parts.month
+            baselineBirthdayDay = parts.day
+            draftBirthdayIsSet = true
+            baselineBirthdayIsSet = true
+        } else {
+            draftBirthdayMonth = 6
+            draftBirthdayDay = 13
+            baselineBirthdayMonth = 6
+            baselineBirthdayDay = 13
+            draftBirthdayIsSet = false
+            baselineBirthdayIsSet = false
+        }
     }
 
     private func save() async {
@@ -296,6 +374,26 @@ struct EditProfileView: View {
         let usernameChanged = canEditUsername
             && trimmedUsername != baselineUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayNameChanged = trimmedName != baselineDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let birthdayChanged =
+            draftBirthdayIsSet != baselineBirthdayIsSet
+            || draftBirthdayMonth != baselineBirthdayMonth
+            || draftBirthdayDay != baselineBirthdayDay
+
+        let parsedBirthday: Date?
+        if draftBirthdayIsSet {
+            guard let date = ProfileBirthdayFormatting.date(
+                month: draftBirthdayMonth,
+                day: draftBirthdayDay
+            ) else {
+                await MainActor.run {
+                    saveError = ProfileBirthdayError.invalidFormat.localizedDescription
+                }
+                return
+            }
+            parsedBirthday = date
+        } else {
+            parsedBirthday = nil
+        }
 
         do {
             if usernameChanged {
@@ -307,6 +405,9 @@ struct EditProfileView: View {
             }
             if displayNameChanged {
                 try repository.updateDisplayName(trimmedName, userId: userId.uuidString)
+            }
+            if birthdayChanged {
+                try repository.updateBirthday(parsedBirthday, userId: userId.uuidString)
             }
             // TODO: Revisit profile style tags — re-enable repository.updateStyleTags when shipping the feature.
 

@@ -183,7 +183,8 @@ enum ItemPhotoSlot {
             newPhoto.id = UUID()
         }
         PhotoContentBounds.assignProcessedData(processedData, sourceImage: image, to: newPhoto)
-        newPhoto.thumbnailData = image.generateThumbnail()
+        newPhoto.thumbnailData = image.gridThumbnailDataMatchingItemDetailHero()
+            ?? image.generateThumbnail()
         newPhoto.type = type
         newPhoto.isPrimary = asPrimary
         newPhoto.createdAt = now

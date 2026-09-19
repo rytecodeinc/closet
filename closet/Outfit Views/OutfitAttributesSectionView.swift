@@ -31,6 +31,9 @@ struct OutfitAttributesSectionView: View {
             if showsCategoryRow {
                 categoryRow()
             }
+            if showsSeasonRow {
+                seasonRow()
+            }
             if showsTagRow {
                 tagRow()
             }
@@ -47,6 +50,12 @@ struct OutfitAttributesSectionView: View {
 
     private var showsCategoryRow: Bool {
         !isReadOnly && !redressSuggestionMode
+    }
+
+    private var showsSeasonRow: Bool {
+        if redressSuggestionMode { return false }
+        if isReadOnly { return hasSeasons }
+        return true
     }
 
     private var showsTagRow: Bool {
@@ -67,6 +76,11 @@ struct OutfitAttributesSectionView: View {
         !(outfit.category?.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
+    private var hasSeasons: Bool {
+        guard let seasons = outfit.seasons as? Set<Season> else { return false }
+        return !seasons.isEmpty
+    }
+
     private var hasTags: Bool {
         guard let tagSet = outfit.tags as? Set<Tag> else { return false }
         return !tagSet.isEmpty
@@ -84,7 +98,7 @@ struct OutfitAttributesSectionView: View {
 // MARK: - Sheet enum
 extension OutfitAttributesSectionView {
     enum Sheet: String, Identifiable {
-        case name, category, tag, notes
+        case name, category, season, tag, notes
         var id: String { rawValue }
     }
 }
@@ -112,6 +126,19 @@ extension OutfitAttributesSectionView {
             } else {
                 Button { activeSheet = .category } label: {
                     editableAttributeLabel(title: "Category", value: outfit.category?.name)
+                }
+            }
+        }
+    }
+
+    // Seasons
+    func seasonRow() -> some View {
+        Group {
+            if isReadOnly {
+                readOnlyAttributeRow(title: "Seasons", value: seasonNamesText)
+            } else {
+                Button { activeSheet = .season } label: {
+                    editableAttributeLabel(title: "Seasons", value: seasonNamesText, truncatePrefix: 20)
                 }
             }
         }
@@ -155,6 +182,11 @@ extension OutfitAttributesSectionView {
                     .multilineTextAlignment(.trailing)
             }
         }
+    }
+
+    private var seasonNamesText: String? {
+        guard let seasons = outfit.seasons as? Set<Season>, !seasons.isEmpty else { return nil }
+        return seasons.compactMap { $0.name }.sorted().joined(separator: ", ")
     }
 
     private var tagNamesText: String? {
@@ -301,11 +333,17 @@ struct OutfitHistoryDateRow: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            Text(date, style: .date)
+            Text(Self.historyDateFormatter.string(from: date))
                 .foregroundColor(.gray)
                 .fixedSize(horizontal: true, vertical: false)
         }
     }
+
+    private static let historyDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d, yyyy"
+        return formatter
+    }()
 }
 
 // MARK: - Sheet destination extension
@@ -315,6 +353,7 @@ extension OutfitAttributesSectionView.Sheet {
         switch self {
         case .name:     SetOutfitNameView(outfit: outfit)
         case .category: SetOutfitCategoryView(outfit: outfit)
+        case .season:   SetOutfitSeasonView(outfit: outfit)
         case .tag:      SetOutfitTagView(outfit: outfit)
         case .notes:    SetOutfitNotesView(outfit: outfit)
         }

@@ -20,6 +20,7 @@ ALTER TABLE item_prices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE item_links ENABLE ROW LEVEL SECURITY;
 ALTER TABLE item_colors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE item_seasons ENABLE ROW LEVEL SECURITY;
+ALTER TABLE outfit_seasons ENABLE ROW LEVEL SECURITY;
 ALTER TABLE item_tags ENABLE ROW LEVEL SECURITY;
 ALTER TABLE item_collections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE item_wardrobes ENABLE ROW LEVEL SECURITY;
@@ -364,6 +365,25 @@ WITH CHECK (
     EXISTS (
         SELECT 1 FROM outfits 
         WHERE outfits.id = outfit_tags.outfit_id 
+        AND outfits.user_id::text = auth.uid()::text
+    )
+);
+
+-- Outfit Seasons (join with outfits table to check user_id)
+DROP POLICY IF EXISTS "Users can manage own outfit seasons" ON outfit_seasons;
+CREATE POLICY "Users can manage own outfit seasons"
+ON outfit_seasons FOR ALL
+USING (
+    EXISTS (
+        SELECT 1 FROM outfits
+        WHERE outfits.id = outfit_seasons.outfit_id
+        AND outfits.user_id::text = auth.uid()::text
+    )
+)
+WITH CHECK (
+    EXISTS (
+        SELECT 1 FROM outfits
+        WHERE outfits.id = outfit_seasons.outfit_id
         AND outfits.user_id::text = auth.uid()::text
     )
 );

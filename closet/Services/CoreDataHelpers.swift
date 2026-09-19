@@ -731,6 +731,37 @@ extension NSManagedObjectContext {
         return dedupeIfScoped(try fetch(request), userId: uid)
     }
 
+    /// Seasons linked to the user's non-deleted outfits.
+    /// When `wardrobe` is set, only seasons on outfits visible in that wardrobe tab are returned.
+    func fetchOutfitSeasonsForFilterList(userId: String?, wardrobe: Wardrobe? = nil) throws -> [Season] {
+        guard let uid = userId, !uid.isEmpty else { return [] }
+
+        let request = NSFetchRequest<Outfit>(entityName: "Outfit")
+        request.predicate = NSPredicate(
+            format: "userId == %@ AND isDraft != YES AND (isSoftDeleted != YES OR isSoftDeleted == nil)",
+            uid
+        )
+        let outfits = try fetch(request)
+        let visibleOutfits: [Outfit]
+        if let wardrobe {
+            visibleOutfits = outfits.filter { $0.isVisible(in: wardrobe) }
+        } else {
+            visibleOutfits = outfits
+        }
+
+        var seasonsByID: [NSManagedObjectID: Season] = [:]
+        for outfit in visibleOutfits {
+            for season in (outfit.seasons as? Set<Season>) ?? [] {
+                seasonsByID[season.objectID] = season
+            }
+        }
+
+        let sorted = seasonsByID.values.sorted {
+            ($0.name ?? "").localizedCaseInsensitiveCompare($1.name ?? "") == .orderedAscending
+        }
+        return dedupeIfScoped(sorted, userId: uid)
+    }
+
     /// Outfit categories linked to the user's visible outfits (non-draft, non-deleted).
     /// When `wardrobe` is set, only categories on outfits visible in that wardrobe tab are returned.
     func fetchOutfitCategoriesForFilterList(userId: String?, wardrobe: Wardrobe? = nil) throws -> [OutfitCategory] {
@@ -1074,6 +1105,43 @@ func pastWornEvents(for outfit: Outfit, now: Date = Date()) -> [Event] {
         let right = eventEffectiveEndDate($1) ?? .distantPast
         return left > right
     }
+}
+
+/// Inclusive local calendar days an event spans, capped at `now` (multi-day = one wear per day).
+func wearDays(for event: Event, calendar: Calendar = .current, now: Date = Date()) -> [Date] {
+    guard let start = event.startDate ?? event.endDate else { return [] }
+    let end = event.endDate ?? start
+    let today = calendar.startOfDay(for: now)
+    return EventTripDayWardrobe.days(from: start, to: end, calendar: calendar)
+        .filter { $0 <= today }
+}
+
+/// Unique wear days for an item (direct or via outfit events). Optional `range` is inclusive day bounds.
+func wearDays(
+    for item: Item,
+    in range: ClosedRange<Date>? = nil,
+    calendar: Calendar = .current,
+    now: Date = Date()
+) -> Set<Date> {
+    var days: Set<Date> = []
+    for event in pastWornEvents(for: item, now: now) {
+        for day in wearDays(for: event, calendar: calendar, now: now) {
+            if let range, !(range.lowerBound...range.upperBound).contains(day) {
+                continue
+            }
+            days.insert(day)
+        }
+    }
+    return days
+}
+
+func wearDayCount(
+    for item: Item,
+    in range: ClosedRange<Date>? = nil,
+    calendar: Calendar = .current,
+    now: Date = Date()
+) -> Int {
+    wearDays(for: item, in: range, calendar: calendar, now: now).count
 }
 
 // MARK: - UserProfile avatar URL

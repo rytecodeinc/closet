@@ -1,0 +1,31 @@
+---
+description: Deferred — add “None” filter option across item/outfit attributes
+globs: closet/Filter/ItemFilterView.swift,closet/Filter/OutfitFilterView.swift,closet/Filter/ItemFilterModel.swift,closet/Filter/OutfitFilterModel.swift,closet/Selection Views/**/*Filter*.swift,closet/Filter/*FilterListView.swift
+alwaysApply: false
+---
+
+# Deferred: “None” option on item/outfit attribute filters
+
+**Status:** Deferred — revisit later. Do **not** build this now.
+
+## Goal
+
+Let users filter to items/outfits **missing** an attribute (find gaps to fill), via a **None** row in each attribute filter list — same idea as existing tags / category / brand / size / color / location “None” on items.
+
+## Already have “None” (items)
+
+- Category, brand, size, colors, location, tags (`ItemFilterModel` `*NotSet*` / sentinel values + matching list rows).
+
+## Gaps to revisit
+
+1. **Outfit filters** (`OutfitFilterModel` / `OutfitFilterView` / list views):
+   - Tags already support `filterTagsNotSet`.
+   - Add **None** for **category** and **seasons** (and any other outfit attributes added later).
+2. **Item seasons**: season filter UI is currently commented out in `ItemFilterView`; if/when seasons filter returns, include **None** (`seasons.@count == 0`) consistent with colors/tags.
+3. Keep **None** mutually exclusive with concrete selections (same pattern as tags).
+4. Wire predicates, filter summary labels (“None”), active-filter counts, and filter keys / empty states.
+5. Remote / read-only profile modes: only expose **None** where the attribute is actually filterable from visible data.
+
+## When done
+
+Remove this rule.

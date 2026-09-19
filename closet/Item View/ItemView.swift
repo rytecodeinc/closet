@@ -42,11 +42,13 @@ struct ItemView: View {
                 itemImageView(
                     Image(uiImage: itemImage)
                         .resizable()
+                        .scaledToFill()
                 )
             } else {
                 itemImageView(
                     Image(systemName: "photo")
                         .resizable()
+                        .scaledToFit()
                         .foregroundColor(.gray)
                 )
             }

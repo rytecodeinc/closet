@@ -19,6 +19,10 @@ struct EventIndividualItemSelection: View {
     @EnvironmentObject private var authSession: AuthSession
 
     @ObservedObject var event: Event
+    /// When set, selection is saved onto this option instead of the event’s direct wardrobe.
+    var wardrobeOption: EventWardrobeOption? = nil
+    /// When false, selection stays in the current context without saving to the store (Event Add draft).
+    var persistsChangesToStore: Bool = true
     /// Calendar tab path — filter appends routes (no nested `isPresented`).
     @Binding var navigationPath: NavigationPath
     /// When nil, the user's primary closet wardrobe is used.
@@ -145,6 +149,7 @@ struct EventIndividualItemSelection: View {
         key += outfitFilterModel.selectedCategory?.name ?? ""
         key += outfitFilterModel.selectedTags.map { $0.objectID.uriRepresentation().absoluteString }.sorted().joined(separator: ",")
         key += outfitFilterModel.filterTagsNotSet ? "tagsNotSet" : ""
+        key += outfitFilterModel.selectedSeasons.sorted().joined(separator: ",")
         key += outfitFilterModel.favoritesOnly ? "favoritesOnly" : ""
         key += outfitFilterModel.sortOrder.sortAscending ? "sortAsc" : "sortDesc"
         return key
@@ -155,10 +160,14 @@ struct EventIndividualItemSelection: View {
         navigationPath: Binding<NavigationPath>,
         initialWardrobe: Wardrobe? = nil,
         deleteEmptyOotdDraftOnDismiss: Bool = false,
+        wardrobeOption: EventWardrobeOption? = nil,
+        persistsChangesToStore: Bool = true,
         onItemsFilter: (() -> Void)? = nil,
         onOutfitsFilter: (() -> Void)? = nil
     ) {
         self.event = event
+        self.wardrobeOption = wardrobeOption
+        self.persistsChangesToStore = persistsChangesToStore
         self.initialWardrobe = initialWardrobe
         self.deleteEmptyOotdDraftOnDismiss = deleteEmptyOotdDraftOnDismiss
         self._navigationPath = navigationPath
@@ -352,7 +361,7 @@ struct EventIndividualItemSelection: View {
                 }
             }
             .listStyle(.plain)
-            .navigationTitle("Your Wardrobes")
+            .navigationTitle("Wardrobes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(Color(UIColor.secondarySystemBackground), for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
@@ -391,10 +400,14 @@ struct EventIndividualItemSelection: View {
                 message: "Choose a closet to browse items."
             )
         } else if closetItems.isEmpty {
+            let hasFilters = filterModel.activeFilterCount > 0
+                || !filterModel.trimmedSearchQuery.isEmpty
             emptyState(
                 icon: "tshirt",
-                title: "No items",
-                message: "Add items to this wardrobe or adjust your filters."
+                title: hasFilters ? "No matching items" : "No items",
+                message: hasFilters
+                    ? "Try adjusting your filters or search."
+                    : "This wardrobe doesn’t have any items yet."
             )
         } else {
             itemsGrid(closetItems)
@@ -420,10 +433,14 @@ struct EventIndividualItemSelection: View {
                 message: "Choose a closet to browse outfits."
             )
         } else if outfits.isEmpty {
+            let hasFilters = outfitFilterModel.activeFilterCount > 0
+                || !outfitFilterModel.trimmedSearchQuery.isEmpty
             emptyState(
                 icon: "tshirt",
-                title: "No outfits",
-                message: "Create an outfit in this wardrobe or adjust your filters."
+                title: hasFilters ? "No matching outfits" : "No outfits",
+                message: hasFilters
+                    ? "Try adjusting your filters or search."
+                    : "This wardrobe doesn’t have any outfits yet."
             )
         } else {
             outfitsGrid(outfits)
@@ -535,6 +552,7 @@ struct EventIndividualItemSelection: View {
     }
 
     private func cleanupEmptyOotdDraftIfNeeded() {
+        guard wardrobeOption == nil else { return }
         guard deleteEmptyOotdDraftOnDismiss, event.isOutfitOfTheDay else { return }
         let itemCount = (event.items as? NSOrderedSet)?.count ?? 0
         let outfitCount = (event.outfits as? Set<Outfit>)?.count ?? 0
@@ -542,10 +560,12 @@ struct EventIndividualItemSelection: View {
 
         if event.objectID.isTemporaryID {
             viewContext.delete(event)
-        } else {
+        } else if persistsChangesToStore {
             softDelete(event)
+        } else {
+            viewContext.delete(event)
         }
-        guard viewContext.hasChanges else { return }
+        guard persistsChangesToStore, viewContext.hasChanges else { return }
         do {
             try viewContext.save()
             SyncService.shared.syncEventIfNeeded(event)
@@ -579,9 +599,10 @@ struct EventIndividualItemSelection: View {
         guard let id = outfit.id else { return }
         if selectedOutfitsById[id] != nil {
             selectedOutfitsById.removeValue(forKey: id)
-        } else {
-            selectedOutfitsById[id] = outfit
+            return
         }
+        // Wearing and deciding options allow one outfit each.
+        selectedOutfitsById = [id: outfit]
     }
 
     // MARK: - Search helpers
@@ -719,7 +740,17 @@ struct EventIndividualItemSelection: View {
     }
 
     private func preselectExistingContent() {
-        if let existingItems = event.items as? NSOrderedSet {
+        let existingItems: NSOrderedSet?
+        let existingOutfits: Set<Outfit>?
+        if let wardrobeOption {
+            existingItems = wardrobeOption.items as? NSOrderedSet
+            existingOutfits = wardrobeOption.outfits as? Set<Outfit>
+        } else {
+            existingItems = event.items as? NSOrderedSet
+            existingOutfits = event.outfits as? Set<Outfit>
+        }
+
+        if let existingItems {
             var items: [UUID: Item] = [:]
             var orderedIDs: [UUID] = []
             for case let item as Item in existingItems.array {
@@ -732,7 +763,7 @@ struct EventIndividualItemSelection: View {
             selectedItemIDs = orderedIDs
         }
 
-        if let existingOutfits = event.outfits as? Set<Outfit> {
+        if let existingOutfits {
             var outfitsMap: [UUID: Outfit] = [:]
             for outfit in existingOutfits {
                 if let id = outfit.id {
@@ -746,15 +777,22 @@ struct EventIndividualItemSelection: View {
     // MARK: - Save
 
     private func attemptSaveSelection() {
-        if selectedItemIDs.count > 1 {
+        // Deciding options always keep multi-item picks as loose items (no outfit prompt).
+        // Wearing: ask items vs outfit here — Event Add Save must not ask again.
+        if wardrobeOption == nil, selectedItemIDs.count > 1 {
             showSaveAsOutfitAlert = true
             return
         }
-        commitSaveSelection(saveMultipleAsOutfit: nil)
+        commitSaveSelection(saveMultipleAsOutfit: false)
         dismiss()
     }
 
     private func commitSaveSelection(saveMultipleAsOutfit: Bool?) {
+        if let wardrobeOption {
+            commitSaveSelection(on: wardrobeOption, saveMultipleAsOutfit: saveMultipleAsOutfit)
+            return
+        }
+
         if let existingItems = event.items as? NSOrderedSet {
             event.removeFromItems(existingItems)
         }
@@ -769,7 +807,11 @@ struct EventIndividualItemSelection: View {
                 event.removeFromOutfits(outfit)
             }
         }
-        for outfit in selectedOutfitsById.values {
+        // Wearing is limited to a single outfit.
+        let wearingOutfits = selectedOutfitsById.values.sorted {
+            ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
+        }
+        if let outfit = wearingOutfits.first {
             event.addToOutfits(outfit)
         }
 
@@ -786,14 +828,79 @@ struct EventIndividualItemSelection: View {
             )
         }
 
-        if !event.objectID.isTemporaryID {
-            setUpdatedAt(event)
+        if event.objectID.isTemporaryID {
             do {
-                try viewContext.save()
-                SyncService.shared.syncEventIfNeeded(event)
+                try viewContext.obtainPermanentIDs(for: [event])
             } catch {
-                print("Failed to save event selection: \(error)")
+                print("Failed to obtain permanent ID for event selection: \(error)")
+                return
             }
+        }
+
+        setUpdatedAt(event)
+        guard persistsChangesToStore else { return }
+        do {
+            try viewContext.save()
+            SyncService.shared.syncEventIfNeeded(event)
+        } catch {
+            print("Failed to save event selection: \(error)")
+        }
+    }
+
+    private func commitSaveSelection(
+        on option: EventWardrobeOption,
+        saveMultipleAsOutfit: Bool?
+    ) {
+        if let existingItems = option.items as? NSOrderedSet {
+            option.removeFromItems(existingItems)
+        }
+        for id in selectedItemIDs {
+            if let item = selectedItemsById[id] {
+                option.addToItems(item)
+            }
+        }
+
+        if let existingOutfits = option.outfits as? Set<Outfit> {
+            for outfit in existingOutfits {
+                option.removeFromOutfits(outfit)
+            }
+        }
+        // Deciding options are limited to a single outfit.
+        let optionOutfits = selectedOutfitsById.values.sorted {
+            ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
+        }
+        if let outfit = optionOutfits.first {
+            option.addToOutfits(outfit)
+        }
+
+        if EventWardrobeOptions.shouldMaterializeLooseItemsOnSave(
+            itemCount: selectedItemIDs.count,
+            saveMultipleAsOutfit: saveMultipleAsOutfit
+        ) {
+            _ = EventWardrobeOptions.materializeLooseItemsIfNeeded(
+                on: option,
+                userId: event.userId ?? currentUserId,
+                in: viewContext
+            )
+        }
+
+        if option.objectID.isTemporaryID {
+            do {
+                try viewContext.obtainPermanentIDs(for: [option])
+            } catch {
+                print("Failed to obtain permanent ID for wardrobe option: \(error)")
+                return
+            }
+        }
+
+        setUpdatedAt(option)
+        setUpdatedAt(event)
+        guard persistsChangesToStore else { return }
+        do {
+            try viewContext.save()
+            SyncService.shared.syncEventIfNeeded(event)
+        } catch {
+            print("Failed to save wardrobe option selection: \(error)")
         }
     }
 }

@@ -538,6 +538,16 @@ struct OutfitTagJunction: Codable {
     }
 }
 
+struct OutfitSeasonJunction: Codable {
+    let outfitId: String
+    let seasonId: String
+
+    enum CodingKeys: String, CodingKey {
+        case outfitId = "outfit_id"
+        case seasonId = "season_id"
+    }
+}
+
 struct OutfitItemResponse: Codable {
     let itemId: String
 
@@ -551,6 +561,14 @@ struct OutfitTagResponse: Codable {
 
     enum CodingKeys: String, CodingKey {
         case tagId = "tag_id"
+    }
+}
+
+struct OutfitSeasonResponse: Codable {
+    let seasonId: String
+
+    enum CodingKeys: String, CodingKey {
+        case seasonId = "season_id"
     }
 }
 
@@ -691,8 +709,10 @@ struct SyncUserProfileData: Codable {
     let username: String?
     let displayName: String?
     let styleTags: [String]?
+    /// `yyyy-MM-dd`, or `nil` to clear when encoded with `encode(_:forKey:)`.
+    let birthday: String?
     let updatedAt: String?
-    
+
     enum CodingKeys: String, CodingKey {
         case userId = "user_id"
         case weightKg = "weight_kg"
@@ -700,7 +720,21 @@ struct SyncUserProfileData: Codable {
         case username
         case displayName = "display_name"
         case styleTags = "style_tags"
+        case birthday
         case updatedAt = "updated_at"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(userId, forKey: .userId)
+        try container.encodeIfPresent(weightKg, forKey: .weightKg)
+        try container.encodeIfPresent(weightUnit, forKey: .weightUnit)
+        try container.encodeIfPresent(username, forKey: .username)
+        try container.encodeIfPresent(displayName, forKey: .displayName)
+        try container.encodeIfPresent(styleTags, forKey: .styleTags)
+        // Always write birthday so clearing DOB persists (null vs omitted).
+        try container.encode(birthday, forKey: .birthday)
+        try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
     }
 }
 

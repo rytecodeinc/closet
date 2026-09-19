@@ -420,6 +420,11 @@ class SyncService: ObservableObject {
         await SyncEngine.shared.syncDisplayNameToCoreData(displayName, userId: userId)
     }
 
+    func syncBirthdayToCoreData(_ birthday: Date?) async {
+        let userId = supabaseService.currentUser?.id.uuidString
+        await SyncEngine.shared.syncBirthdayToCoreData(birthday, userId: userId)
+    }
+
     func syncAvatarUrlToCoreData(_ avatarUrl: String?) async {
         let userId = supabaseService.currentUser?.id.uuidString
         await SyncEngine.shared.syncAvatarUrlToCoreData(avatarUrl, userId: userId)

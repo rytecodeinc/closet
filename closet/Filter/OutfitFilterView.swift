@@ -21,6 +21,8 @@ struct OutfitFilterView: View {
     var remoteProfileMode: Bool = false
     var selectedWardrobe: Wardrobe?
 
+    @State private var showsSeasonsFilter = false
+
     private var currentUserId: String? {
         authSession.userId?.uuidString
     }
@@ -49,6 +51,23 @@ struct OutfitFilterView: View {
                             Text(category.name ?? "")
                                 .foregroundColor(.gray)
                                 .lineLimit(1)
+                        }
+                    }
+                }
+
+                if showsSeasonsFilter, !remoteProfileMode {
+                    NavigationLink(value: OutfitFilterAttributeRoute.seasons) {
+                        HStack {
+                            filterAttributeLabel(
+                                "Seasons",
+                                selectionCount: filterModel.selectedSeasons.count
+                            )
+                            Spacer()
+                            if let seasonsLabel = filterModel.selectedSeasonsDisplayLabel {
+                                Text(seasonsLabel)
+                                    .foregroundColor(.gray)
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }
@@ -91,6 +110,12 @@ struct OutfitFilterView: View {
                         userId: currentUserId,
                         outfitFilterWardrobe: selectedWardrobe
                     )
+                case .seasons:
+                    OutfitSeasonFilterListView(
+                        selectedSeasonNames: $filterModel.selectedSeasons,
+                        userId: currentUserId,
+                        outfitFilterWardrobe: selectedWardrobe
+                    )
                 case .tags:
                     TagFilterListView(
                         selectedTags: $filterModel.selectedTags,
@@ -114,6 +139,29 @@ struct OutfitFilterView: View {
                 }
             }
             .modifier(OtherUserProfileSerifModifier(isActive: remoteProfileMode))
+            .onAppear {
+                refreshShowsSeasonsFilter()
+            }
+    }
+
+    private func refreshShowsSeasonsFilter() {
+        if !filterModel.selectedSeasons.isEmpty {
+            showsSeasonsFilter = true
+            return
+        }
+        guard let uid = currentUserId, !uid.isEmpty else {
+            showsSeasonsFilter = false
+            return
+        }
+        do {
+            let seasons = try viewContext.fetchOutfitSeasonsForFilterList(
+                userId: uid,
+                wardrobe: selectedWardrobe
+            )
+            showsSeasonsFilter = !seasons.isEmpty
+        } catch {
+            showsSeasonsFilter = false
+        }
     }
 
     private func filterAttributeLabel(_ title: String, selectionCount: Int) -> some View {

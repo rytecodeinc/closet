@@ -130,6 +130,12 @@ extension SyncEngine {
         } catch {
             print("⚠️ Failed to delete outfit_tags: \(error.localizedDescription)")
         }
+        do {
+            try await supabase.supabaseClient.from("outfit_seasons")
+                .delete().eq("outfit_id", value: outfitId.uuidString).execute()
+        } catch {
+            print("⚠️ Failed to delete outfit_seasons: \(error.localizedDescription)")
+        }
         try await supabase.supabaseClient.from("outfits")
             .delete().eq("id", value: outfitId.uuidString).execute()
     }
@@ -151,6 +157,8 @@ extension SyncEngine {
             let unsyncedItemObjectIDs: [NSManagedObjectID]
             let itemIds: Set<String>
             let tagIds: Set<String>
+            let seasonIds: Set<String>
+            let unsyncedSeasonObjectIDs: [NSManagedObjectID]
         }
 
         let snapshot = try await performOnSyncContext { ctx -> OutfitSyncSnapshot? in
@@ -185,6 +193,26 @@ extension SyncEngine {
                 tagIds = Set()
             }
 
+            var unsyncedSeasonObjectIDs: [NSManagedObjectID] = []
+            let seasonIds: Set<String>
+            if let seasons = outfit.seasons as? Set<Season> {
+                seasonIds = Self.normalizedUUIDStringSet(seasons.compactMap { $0.id?.uuidString })
+                for season in seasons {
+                    guard season.id != nil else { continue }
+                    if season.userId == nil || season.userId?.isEmpty == true {
+                        season.userId = userId.uuidString
+                    }
+                    if season.syncedAt == nil || (season.updatedAt ?? .distantPast) > (season.syncedAt ?? .distantPast) {
+                        unsyncedSeasonObjectIDs.append(season.objectID)
+                    }
+                }
+                if ctx.hasChanges {
+                    try ctx.save()
+                }
+            } else {
+                seasonIds = Set()
+            }
+
             return OutfitSyncSnapshot(
                 outfitId: outfitId,
                 isSoftDeleted: outfit.isSoftDeleted,
@@ -201,7 +229,9 @@ extension SyncEngine {
                 updatedAt: outfit.updatedAt,
                 unsyncedItemObjectIDs: unsyncedItemObjectIDs,
                 itemIds: itemIds,
-                tagIds: tagIds
+                tagIds: tagIds,
+                seasonIds: seasonIds,
+                unsyncedSeasonObjectIDs: unsyncedSeasonObjectIDs
             )
         }
 
@@ -309,7 +339,20 @@ extension SyncEngine {
             }
         }
 
-        try await syncOutfitRelationships(itemIds: snapshot.itemIds, tagIds: snapshot.tagIds, outfitId: outfitId)
+        for seasonObjectID in snapshot.unsyncedSeasonObjectIDs {
+            do {
+                try await syncSeason(objectID: seasonObjectID, userId: userId)
+            } catch {
+                print("⚠️ Failed to pre-sync outfit season: \(error.localizedDescription)")
+            }
+        }
+
+        try await syncOutfitRelationships(
+            itemIds: snapshot.itemIds,
+            tagIds: snapshot.tagIds,
+            seasonIds: snapshot.seasonIds,
+            outfitId: outfitId
+        )
 
         try await performOnSyncContext { ctx in
             guard let outfit = try ctx.existingObject(with: objectID) as? Outfit else { return }
@@ -322,7 +365,12 @@ extension SyncEngine {
         try await syncOutfit(objectID: outfit.objectID, userId: userId)
     }
 
-    func syncOutfitRelationships(itemIds: Set<String>, tagIds: Set<String>, outfitId: UUID) async throws {
+    func syncOutfitRelationships(
+        itemIds: Set<String>,
+        tagIds: Set<String>,
+        seasonIds: Set<String>,
+        outfitId: UUID
+    ) async throws {
         let existingItemsResponse = try await (await getSupabase()).supabaseClient.from("outfit_items")
             .select("item_id")
             .eq("outfit_id", value: outfitId.uuidString)
@@ -378,6 +426,33 @@ extension SyncEngine {
             let junction = OutfitTagJunction(outfitId: outfitId.uuidString, tagId: tagId)
             try await (await getSupabase()).supabaseClient.from("outfit_tags")
                 .upsert(junction, onConflict: "outfit_id,tag_id")
+                .execute()
+        }
+
+        let existingSeasonsResponse = try await (await getSupabase()).supabaseClient.from("outfit_seasons")
+            .select("season_id")
+            .eq("outfit_id", value: outfitId.uuidString)
+            .execute()
+
+        let existingSeasonIds: Set<String>
+        if let decoded = try? JSONDecoder().decode([OutfitSeasonResponse].self, from: existingSeasonsResponse.data) {
+            existingSeasonIds = Self.normalizedUUIDStringSet(decoded.compactMap { $0.seasonId })
+        } else {
+            existingSeasonIds = Set()
+        }
+
+        for idToDelete in existingSeasonIds.subtracting(seasonIds) {
+            try? await getSupabase().supabaseClient.from("outfit_seasons")
+                .delete()
+                .eq("outfit_id", value: outfitId.uuidString)
+                .eq("season_id", value: idToDelete)
+                .execute()
+        }
+
+        for seasonId in seasonIds {
+            let junction = OutfitSeasonJunction(outfitId: outfitId.uuidString, seasonId: seasonId)
+            try await (await getSupabase()).supabaseClient.from("outfit_seasons")
+                .upsert(junction, onConflict: "outfit_id,season_id")
                 .execute()
         }
     }

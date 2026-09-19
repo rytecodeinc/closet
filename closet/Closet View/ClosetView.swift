@@ -13,6 +13,7 @@ struct ClosetView: View {
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.appCapabilities) private var appCapabilities
     @EnvironmentObject private var authSession: AuthSession
+    @EnvironmentObject private var deepLinkRouter: DeepLinkRouter
     @StateObject var filterModel = ItemFilterModel()
     @StateObject var outfitFilterModel = OutfitFilterModel()
     @StateObject private var tabBarHideState = TabBarHideState()
@@ -30,6 +31,21 @@ struct ClosetView: View {
     private var userClosets: [Wardrobe] {
         guard let uid = currentUserId else { return [] }
         return allClosetsOfType.filter { $0.userId == uid }
+    }
+
+    private func wardrobeItemCountLabel(for wardrobe: Wardrobe) -> String {
+        let n = nonDraftItemCount(for: wardrobe)
+        return n == 1 ? "1 item" : "\(n) items"
+    }
+
+    private func nonDraftItemCount(for wardrobe: Wardrobe) -> Int {
+        guard let uid = currentUserId else { return 0 }
+        guard let set = wardrobe.items as? Set<Item> else { return 0 }
+        return set.filter { item in
+            item.userId == uid
+                && item.value(forKey: "isDraft") as? Bool != true
+                && item.value(forKey: "isSoftDeleted") as? Bool != true
+        }.count
     }
     
     @State private var selectedWardrobe: Wardrobe?
@@ -85,6 +101,8 @@ struct ClosetView: View {
                         itemAddPathDestination(queued: false)
                     case .addItemQueued:
                         itemAddPathDestination(queued: true)
+                    case .addItemFromShare:
+                        itemAddFromSharePathDestination()
                     case .addOutfit(let sessionID):
                         outfitAddPathDestination(sessionID: sessionID)
                     case .itemDetail(let uri):
@@ -104,6 +122,11 @@ struct ClosetView: View {
                         try? WardrobeBootstrap.ensureDefaultWardrobes(for: uid, in: viewContext)
                     }
                     setInitialCloset()
+                    consumePendingShareAddIfNeeded()
+                }
+                .onChange(of: deepLinkRouter.pendingShareAddTab) { _, tab in
+                    guard tab == .closet else { return }
+                    consumePendingShareAddIfNeeded()
                 }
                 .alert("New Wardrobe", isPresented: $isCreatingNewCloset) {
                     createClosetAlertButtons()
@@ -209,6 +232,52 @@ private extension ClosetView {
         .toolbar(.hidden, for: .tabBar)
         .onAppear { tabBarHideState.shouldHideTabBar = true }
         .onDisappear { itemAddQueueCoordinator.noteAddViewDismissed() }
+    }
+
+    @ViewBuilder
+    func itemAddFromSharePathDestination() -> some View {
+        let shareImage = deepLinkRouter.navigationIntent?.image
+        let shareURL = deepLinkRouter.navigationIntent?.url
+        let shareTitle = deepLinkRouter.navigationIntent?.title
+        let wardrobe = primaryClosetForShareAdd ?? selectedWardrobe
+        ItemAddView(
+            parentContext: viewContext,
+            selectedWardrobe: wardrobe,
+            initialURL: shareURL,
+            initialImage: shareImage,
+            initialTitle: shareTitle,
+            sessionAccountId: authSession.userId?.uuidString,
+            appliesBackgroundRemovalToShareImages: true
+        )
+        .toolbar(.hidden, for: .tabBar)
+        .onAppear { tabBarHideState.shouldHideTabBar = true }
+        .onDisappear {
+            itemAddQueueCoordinator.noteAddViewDismissed()
+            deepLinkRouter.clearIntent()
+        }
+    }
+
+    private var primaryClosetForShareAdd: Wardrobe? {
+        guard let uid = currentUserId else { return nil }
+        return try? WardrobeBootstrap.fetchPrimaryWardrobe(
+            forType: "closet",
+            userIdString: uid,
+            in: viewContext
+        )
+    }
+
+    private func consumePendingShareAddIfNeeded() {
+        guard deepLinkRouter.pendingShareAddTab == .closet else { return }
+        guard deepLinkRouter.navigationIntent != nil else {
+            _ = deepLinkRouter.consumePendingShareAddTab()
+            return
+        }
+        _ = deepLinkRouter.consumePendingShareAddTab()
+        if let primary = primaryClosetForShareAdd {
+            selectedWardrobe = primary
+        }
+        tabBarHideState.shouldHideTabBar = true
+        navigationPath.append(ItemGridFilterRoute.addItemFromShare)
     }
 
     @ViewBuilder
@@ -421,7 +490,58 @@ private extension ClosetView {
         NavigationView {
             List {
                 ForEach(userClosets, id: \.objectID) { closet in
-                    Button {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: closet.wardrobeVisibility.iconName)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel(closet.wardrobeVisibility.menuLabel)
+
+                            Text(closet.name ?? "Untitled")
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+
+                            if closet.isDefault == true {
+                                Button {
+                                    renameTargetWardrobe = closet
+                                    renameDraft = WardrobeNaming.normalizedUserName(closet.name ?? "")
+                                    showRenameWardrobeAlert = true
+                                } label: {
+                                    Image(systemName: "pencil")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Rename default wardrobe")
+                            }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if closet.isDefault == true {
+                            Text("Default")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(UIColor.secondarySystemBackground))
+                                )
+                        }
+
+                        Text(wardrobeItemCountLabel(for: closet))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+
+                        if closet == selectedWardrobe {
+                            Image(systemName: "checkmark")
+                                .foregroundColor(.blue)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
                         if selectedWardrobe?.objectID != closet.objectID {
                             filterModel.clearAll()
                             outfitFilterModel.clearAll()
@@ -429,33 +549,8 @@ private extension ClosetView {
                         }
                         selectedWardrobe = closet
                         showClosetSheet = false
-                    } label: {
-                        HStack {
-                            Text(closet.name ?? "Untitled")
-                                .foregroundColor(.primary)
-
-                            Spacer()
-
-                            if closet.isDefault == true {
-                                Text("Default")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        Capsule()
-                                            .fill(Color(UIColor.secondarySystemBackground))
-                                    )
-                            }
-
-                            if closet == selectedWardrobe {
-                                Image(systemName: "checkmark")
-                                    .foregroundColor(.blue)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                     // Prevent swipe-to-delete on the default closet
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if closet.isDefault != true {
@@ -479,7 +574,7 @@ private extension ClosetView {
                 }
             }
             .listStyle(.plain)
-            .navigationTitle("Your Wardrobes")
+            .navigationTitle("Wardrobes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(Color(UIColor.secondarySystemBackground), for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)

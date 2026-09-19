@@ -13,6 +13,7 @@ struct WishlistView: View {
     @Environment(\.managedObjectContext) private var viewContext
     @Environment(\.appCapabilities) private var appCapabilities
     @EnvironmentObject private var authSession: AuthSession
+    @EnvironmentObject private var deepLinkRouter: DeepLinkRouter
     @StateObject var filterModel = ItemFilterModel()
     @StateObject var outfitFilterModel = OutfitFilterModel()
     @StateObject private var tabBarHideState = TabBarHideState()
@@ -30,6 +31,21 @@ struct WishlistView: View {
     private var userWishlists: [Wardrobe] {
         guard let uid = currentUserId else { return [] }
         return allWishlistsOfType.filter { $0.userId == uid }
+    }
+
+    private func wardrobeItemCountLabel(for wardrobe: Wardrobe) -> String {
+        let n = nonDraftItemCount(for: wardrobe)
+        return n == 1 ? "1 item" : "\(n) items"
+    }
+
+    private func nonDraftItemCount(for wardrobe: Wardrobe) -> Int {
+        guard let uid = currentUserId else { return 0 }
+        guard let set = wardrobe.items as? Set<Item> else { return 0 }
+        return set.filter { item in
+            item.userId == uid
+                && item.value(forKey: "isDraft") as? Bool != true
+                && item.value(forKey: "isSoftDeleted") as? Bool != true
+        }.count
     }
     
     @State private var selectedWishlist: Wardrobe?
@@ -83,6 +99,8 @@ struct WishlistView: View {
                         itemAddPathDestination(queued: false)
                     case .addItemQueued:
                         itemAddPathDestination(queued: true)
+                    case .addItemFromShare:
+                        itemAddFromSharePathDestination()
                     case .addOutfit(let sessionID):
                         outfitAddPathDestination(sessionID: sessionID)
                     case .itemDetail(let uri):
@@ -102,6 +120,11 @@ struct WishlistView: View {
                         try? WardrobeBootstrap.ensureDefaultWardrobes(for: uid, in: viewContext)
                     }
                     setInitialWishlist()
+                    consumePendingShareAddIfNeeded()
+                }
+                .onChange(of: deepLinkRouter.pendingShareAddTab) { _, tab in
+                    guard tab == .wishlist else { return }
+                    consumePendingShareAddIfNeeded()
                 }
                 .alert("New Wishlist", isPresented: $isCreatingNewWishlist) {
                     createWishlistAlertButtons()
@@ -194,6 +217,52 @@ private extension WishlistView {
         .toolbar(.hidden, for: .tabBar)
         .onAppear { tabBarHideState.shouldHideTabBar = true }
         .onDisappear { itemAddQueueCoordinator.noteAddViewDismissed() }
+    }
+
+    @ViewBuilder
+    func itemAddFromSharePathDestination() -> some View {
+        let shareImage = deepLinkRouter.navigationIntent?.image
+        let shareURL = deepLinkRouter.navigationIntent?.url
+        let shareTitle = deepLinkRouter.navigationIntent?.title
+        let wardrobe = primaryWishlistForShareAdd ?? selectedWishlist
+        ItemAddView(
+            parentContext: viewContext,
+            selectedWardrobe: wardrobe,
+            initialURL: shareURL,
+            initialImage: shareImage,
+            initialTitle: shareTitle,
+            sessionAccountId: authSession.userId?.uuidString,
+            appliesBackgroundRemovalToShareImages: true
+        )
+        .toolbar(.hidden, for: .tabBar)
+        .onAppear { tabBarHideState.shouldHideTabBar = true }
+        .onDisappear {
+            itemAddQueueCoordinator.noteAddViewDismissed()
+            deepLinkRouter.clearIntent()
+        }
+    }
+
+    private var primaryWishlistForShareAdd: Wardrobe? {
+        guard let uid = currentUserId else { return nil }
+        return try? WardrobeBootstrap.fetchPrimaryWardrobe(
+            forType: "wishlist",
+            userIdString: uid,
+            in: viewContext
+        )
+    }
+
+    private func consumePendingShareAddIfNeeded() {
+        guard deepLinkRouter.pendingShareAddTab == .wishlist else { return }
+        guard deepLinkRouter.navigationIntent != nil else {
+            _ = deepLinkRouter.consumePendingShareAddTab()
+            return
+        }
+        _ = deepLinkRouter.consumePendingShareAddTab()
+        if let primary = primaryWishlistForShareAdd {
+            selectedWishlist = primary
+        }
+        tabBarHideState.shouldHideTabBar = true
+        navigationPath.append(ItemGridFilterRoute.addItemFromShare)
     }
 
     @ViewBuilder
@@ -373,7 +442,58 @@ private extension WishlistView {
         NavigationView {
             List {
                 ForEach(userWishlists, id: \.objectID) { wishlist in
-                    Button {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: wishlist.wardrobeVisibility.iconName)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel(wishlist.wardrobeVisibility.menuLabel)
+
+                            Text(wishlist.name ?? "Untitled")
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+
+                            if wishlist.isDefault == true {
+                                Button {
+                                    renameTargetWardrobe = wishlist
+                                    renameDraft = WardrobeNaming.normalizedUserName(wishlist.name ?? "")
+                                    showRenameWardrobeAlert = true
+                                } label: {
+                                    Image(systemName: "pencil")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Rename default wishlist")
+                            }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if wishlist.isDefault == true {
+                            Text("Default")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(UIColor.secondarySystemBackground))
+                                )
+                        }
+
+                        Text(wardrobeItemCountLabel(for: wishlist))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+
+                        if wishlist == selectedWishlist {
+                            Image(systemName: "checkmark")
+                                .foregroundColor(.blue)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
                         if selectedWishlist?.objectID != wishlist.objectID {
                             filterModel.clearAll()
                             outfitFilterModel.clearAll()
@@ -381,33 +501,8 @@ private extension WishlistView {
                         }
                         selectedWishlist = wishlist
                         showWishlistSheet = false
-                    } label: {
-                        HStack {
-                            Text(wishlist.name ?? "Untitled")
-                                .foregroundColor(.primary)
-
-                            Spacer()
-
-                            if wishlist.isDefault == true {
-                                Text("Default")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        Capsule()
-                                            .fill(Color(UIColor.secondarySystemBackground))
-                                    )
-                            }
-
-                            if wishlist == selectedWishlist {
-                                Image(systemName: "checkmark")
-                                    .foregroundColor(.blue)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if wishlist.isDefault != true {
                             Button {
@@ -430,7 +525,7 @@ private extension WishlistView {
                 }
             }
             .listStyle(.plain)
-            .navigationTitle("Your Wishlists")
+            .navigationTitle("Wardrobes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(Color(UIColor.secondarySystemBackground), for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)

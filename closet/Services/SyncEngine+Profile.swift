@@ -45,6 +45,21 @@ extension SyncEngine {
         }
     }
 
+    func syncBirthdayToCoreData(_ birthday: Date?, userId: String?) async {
+        guard let context = viewContext else {
+            print("⚠️ No context available for birthday sync")
+            return
+        }
+        await MainActor.run {
+            let repository = UserProfileRepository(context: context)
+            do {
+                try repository.updateBirthday(birthday, userId: userId, syncToCloud: false)
+            } catch {
+                print("⚠️ Failed to sync birthday to Core Data: \(error.localizedDescription)")
+            }
+        }
+    }
+
     func syncAvatarUrlToCoreData(_ avatarUrl: String?, userId: String?) async {
         guard let context = viewContext else {
             print("⚠️ No context available for avatar URL sync")
@@ -100,17 +115,11 @@ extension SyncEngine {
                     let tags = profile.profileStyleTags.map(\.rawValue)
                     return tags.isEmpty ? nil : tags
                 }(),
+                birthday: profile.birthday.flatMap { ProfileBirthdayFormatting.storageString(from: $0) },
                 updatedAt: profile.updatedAt?.ISO8601String
             )
         }
         guard let profileData else { return }
-
-        let hasData = profileData.weightKg != nil ||
-            profileData.weightUnit != nil ||
-            profileData.username != nil ||
-            profileData.displayName != nil ||
-            profileData.styleTags != nil
-        guard hasData else { return }
 
         let supabase = await getSupabase()
         try await supabase.supabaseClient.from("user_profiles")

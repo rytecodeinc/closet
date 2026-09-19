@@ -1,0 +1,28 @@
+---
+description: Deferred — undo auto background removal on share-imported item images
+globs: closet/Item View/Add Item/ItemAddView.swift,closet/Services/BackgroundRemovalService.swift,closet/Services/PhotoContentBounds.swift,closet/Closet View/ClosetView.swift,closet/Wishlist View/WishlistView.swift,closet/Image Picker/ImageCropperView.swift
+alwaysApply: false
+---
+
+# Deferred: Undo background removal on share-imported images
+
+**Status:** Deferred — revisit later. Do **not** build this now.
+
+## Context
+
+Share → Closet / Wishlist `ItemAddView` (`appliesBackgroundRemovalToShareImages`) runs Vision cutout via `BackgroundRemovalService` after the handoff / scraped product image is set (`applyShareImageWithBackgroundRemoval`, and the same step inside `extractAndApplyMetadata` when scraping). There is no way to restore the original opaque product photo without re-picking or re-sharing.
+
+## Goal
+
+Offer an undo / restore-original for auto-removed backgrounds on **imported** share images (not a redesign of the cropper’s existing Remove Background / restore flow unless that naturally unifies).
+
+## Revisit later
+
+1. Keep the pre-cutout bitmap (or reversible flag) for the current Add session when auto-removal runs.
+2. Surface a clear control on Item Add (e.g. restore original / undo remove background) while the draft still holds that original.
+3. Decide whether restore survives draft save / reopen, or is session-only.
+4. Do not change camera / queue cropper behavior unless explicitly expanding scope.
+
+## When done
+
+Remove this rule.

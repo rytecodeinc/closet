@@ -10,6 +10,12 @@ enum OutfitItemTypeSegment: String, CaseIterable {
     }
 }
 
+/// Top-level sheet mode when an outfit already has canvas items.
+enum OutfitItemsSheetTab: String, CaseIterable {
+    case added = "Added"
+    case wardrobe = "Wardrobe"
+}
+
 struct OutfitItemSelectionView: View {
     let wardrobeType: String
     let lockWardrobeSource: Bool
@@ -17,9 +23,13 @@ struct OutfitItemSelectionView: View {
     @Binding var itemTypeSegment: OutfitItemTypeSegment
     let isOnCanvas: (Item) -> Bool
     var canvasItemCount: Int = 0
+    /// Canvas items for the Added tab (order preserved). Empty → Wardrobe-only chrome.
+    var canvasItems: [Item] = []
     let onAddItem: (Item) -> Void
     let onRemoveFromCanvas: (Item) -> Void
-    var onShowAddedItems: (() -> Void)? = nil
+    var onSelectCanvasItem: ((Item) -> Void)? = nil
+    /// When non-nil and canvas has items, open on Added (default) or Wardrobe.
+    var initialSheetTab: OutfitItemsSheetTab? = .added
 
     @Environment(\.managedObjectContext) private var viewContext
     @EnvironmentObject private var authSession: AuthSession
@@ -37,10 +47,19 @@ struct OutfitItemSelectionView: View {
     @State private var showFilter = false
     @State private var isSearchActive = false
     @State private var didInitializeSession = false
+    @State private var sheetTab: OutfitItemsSheetTab = .wardrobe
+    @State private var itemToRemove: Item?
+    @State private var showRemoveConfirmation = false
     @FocusState private var isSearchFocused: Bool
     @State private var searchDebounceTask: Task<Void, Never>?
 
     private static let searchDebounceNanos: UInt64 = 250_000_000
+
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 1),
+        GridItem(.flexible(), spacing: 1),
+        GridItem(.flexible(), spacing: 1)
+    ]
 
     private var currentUserId: String? { authSession.userId?.uuidString }
 
@@ -53,7 +72,10 @@ struct OutfitItemSelectionView: View {
     }
 
     private var itemsSheetWardrobeType: String {
-        wardrobeType == "wishlist" && itemTypeSegment == .closet ? "closet" : wardrobeType
+        if let selected = selectedWardrobe {
+            return (selected.type ?? "").lowercased() == "wishlist" ? "wishlist" : "closet"
+        }
+        return itemTypeSegment == .wishlist ? "wishlist" : "closet"
     }
 
     private var filterKey: String {
@@ -79,37 +101,36 @@ struct OutfitItemSelectionView: View {
     }
 
     private var wardrobeTitle: String {
-        selectedWardrobe?.name ?? (wardrobeType == "wishlist" ? "Select Wishlist" : "Select Closet")
+        selectedWardrobe?.name
+            ?? (itemsSheetWardrobeType == "wishlist" ? "Select Wishlist" : "Select Closet")
     }
 
     private var wardrobeTitleTap: (() -> Void)? {
         lockWardrobeSource ? nil : { showWardrobeSelection = true }
     }
 
+    /// Curated tab only when there are already-added items and this sheet can add more.
+    private var showsSheetTabPicker: Bool {
+        !canvasItems.isEmpty
+    }
+
+    private var isBrowsingWardrobe: Bool {
+        !showsSheetTabPicker || sheetTab == .wardrobe
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            selectionHeader
-            selectionActionsBar
-
-            ScrollView {
-                if selectedWardrobe == nil {
-                    Text("Please select a wardrobe")
-                        .foregroundColor(.secondary)
-                        .padding()
-                } else {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 1), count: 3), spacing: 1) {
-                        ForEach(closetItems, id: \.objectID) { item in
-                            Button {
-                                onAddItem(item)
-                            } label: {
-                                ItemView(item: item)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
+            if showsSheetTabPicker {
+                sheetTabPicker
             }
-            .frame(maxHeight: .infinity)
+
+            if isBrowsingWardrobe {
+                selectionHeader
+                selectionActionsBar
+                wardrobeBrowseContent
+            } else {
+                addedItemsContent
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
@@ -117,7 +138,13 @@ struct OutfitItemSelectionView: View {
             didInitializeSession = true
             resetFiltersForNewSession()
             bootstrapWardrobeIfNeeded()
+            applyInitialSheetTab()
             fetchClosetItems()
+        }
+        .onChange(of: canvasItems.map(\.objectID)) { _, ids in
+            if ids.isEmpty {
+                sheetTab = .wardrobe
+            }
         }
         .onChange(of: showFilter) { _, isShowing in
             if !isShowing {
@@ -125,6 +152,13 @@ struct OutfitItemSelectionView: View {
             }
         }
         .onChange(of: selectedWardrobe) { _, wardrobe in
+            if let wardrobe {
+                let segment: OutfitItemTypeSegment =
+                    (wardrobe.type ?? "").lowercased() == "wishlist" ? .wishlist : .closet
+                if itemTypeSegment != segment {
+                    itemTypeSegment = segment
+                }
+            }
             if wardrobe?.isDefault != true {
                 filterModel.selectedWardrobes.removeAll()
             }
@@ -140,119 +174,183 @@ struct OutfitItemSelectionView: View {
             scheduleDebouncedFetch()
         }
         .onChange(of: itemTypeSegment) { _, _ in
-            if wardrobeType == "wishlist", !lockWardrobeSource {
-                let targetType = itemTypeSegment == .wishlist ? "wishlist" : "closet"
-                let targetWardrobes = allWardrobes.filter {
-                    $0.type == targetType &&
-                    $0.isSoftDeleted != true &&
-                    (currentUserId == nil || $0.userId == currentUserId)
-                }
-                selectedWardrobe = WardrobeBootstrap.primaryWardrobe(in: targetWardrobes)
+            if !lockWardrobeSource {
+                syncSelectedWardrobeToItemTypeSegment()
             }
             fetchClosetItems()
         }
         .onChange(of: canvasItemCount) { _, _ in
             fetchClosetItems()
         }
-        .navigationDestination(isPresented: $showFilter) {
-            ItemFilterView(
-                filterModel: filterModel,
-                tabBarHideState: tabBarHideState,
-                wardrobeType: itemsSheetWardrobeType,
-                selectedWardrobe: selectedWardrobe
-            )
-        }
-        // Sheet (not nested `navigationDestination(isPresented:)`) — items sheet is already inside
-        // Outfit Add’s NavigationStack / Edit Outfit fullScreenCover; nested isPresented freezes.
-        .sheet(isPresented: $showWardrobeSelection) {
+        // Sheets (not nested `navigationDestination(isPresented:)`) — this view already lives
+        // inside Outfit Add / Edit Outfit’s sheet `NavigationStack`; nested isPresented orphans
+        // Filter (Apply/back blank-pop) the same way wardrobe selection used to freeze.
+        .sheet(isPresented: $showFilter) {
             NavigationStack {
-                SingleWardrobeSelectionView(
-                    selectedWardrobe: $selectedWardrobe,
-                    wardrobeType: itemsSheetWardrobeType
+                ItemFilterView(
+                    filterModel: filterModel,
+                    tabBarHideState: tabBarHideState,
+                    wardrobeType: itemsSheetWardrobeType,
+                    selectedWardrobe: selectedWardrobe
                 )
             }
+        }
+        .sheet(isPresented: $showWardrobeSelection) {
+            SingleWardrobeSelectionView(
+                selectedWardrobe: $selectedWardrobe,
+                wardrobeType: itemsSheetWardrobeType,
+                showsClosetWishlistPicker: true
+            )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-    }
-
-    @ViewBuilder
-    private var selectionHeader: some View {
-        if wardrobeType == "wishlist" {
-            outfitItemsPanel(showsItemTypeMenu: true)
-        } else {
-            outfitItemsPanel(showsItemTypeMenu: false)
-        }
-    }
-
-    @ViewBuilder
-    private func outfitItemsPanel(showsItemTypeMenu: Bool) -> some View {
-        if onShowAddedItems != nil, showsItemTypeMenu {
-            SelectionPanelHeader(
-                title: wardrobeTitle,
-                onTitleTap: wardrobeTitleTap,
-                actionPlacement: .barAboveTitle,
-                leading: { itemTypeMenuPicker },
-                trailing: { selectionHeaderTrailing }
-            )
-        } else if onShowAddedItems != nil {
-            SelectionPanelHeader(
-                title: wardrobeTitle,
-                onTitleTap: wardrobeTitleTap,
-                actionPlacement: .barAboveTitle,
-                leading: { EmptyView() },
-                trailing: { selectionHeaderTrailing }
-            )
-        } else if showsItemTypeMenu {
-            SelectionPanelHeader(
-                title: wardrobeTitle,
-                onTitleTap: wardrobeTitleTap,
-                actionPlacement: .barAboveTitle,
-                leading: { itemTypeMenuPicker },
-                trailing: { EmptyView() }
-            )
-        } else {
-            SelectionPanelHeader(
-                title: wardrobeTitle,
-                onTitleTap: wardrobeTitleTap
-            )
-        }
-    }
-
-    private var itemTypeMenuPicker: some View {
-        Menu {
-            Picker("Item Type", selection: $itemTypeSegment) {
-                Text(OutfitItemTypeSegment.closet.rawValue).tag(OutfitItemTypeSegment.closet)
-                Text(OutfitItemTypeSegment.wishlist.rawValue).tag(OutfitItemTypeSegment.wishlist)
+        .alert("Remove Item", isPresented: $showRemoveConfirmation) {
+            Button("Cancel", role: .cancel) {
+                itemToRemove = nil
             }
-        } label: {
-            HStack(spacing: 4) {
-                Text(itemTypeSegment.rawValue)
-                    .font(.subheadline.weight(.semibold))
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption.weight(.semibold))
-            }
-            .foregroundStyle(.primary)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Item type, \(itemTypeSegment.rawValue)")
-    }
-
-    @ViewBuilder
-    private var selectionHeaderTrailing: some View {
-        if let onShowAddedItems {
-            Button(action: onShowAddedItems) {
-                HStack(spacing: 4) {
-                    Image(systemName: "pencil")
-                    Text("View Items")
+            Button("Remove", role: .destructive) {
+                if let itemToRemove {
+                    onRemoveFromCanvas(itemToRemove)
+                    self.itemToRemove = nil
                 }
-                .font(.subheadline)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("View items")
+        } message: {
+            if let itemToRemove {
+                Text("Remove \"\(itemDisplayName(itemToRemove))\" from this outfit?")
+            }
         }
+    }
+
+    private var sheetTabPicker: some View {
+        Picker("", selection: $sheetTab) {
+            ForEach(OutfitItemsSheetTab.allCases, id: \.self) { tab in
+                Text(tab.rawValue).tag(tab)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal)
+        .padding(.top, 20)
+        .padding(.bottom)
+        .background(Color(UIColor.secondarySystemBackground))
+    }
+
+    private var hasActiveItemFilters: Bool {
+        filterModel.activeFilterCount > 0 || !filterModel.trimmedSearchQuery.isEmpty
+    }
+
+    @ViewBuilder
+    private var wardrobeBrowseContent: some View {
+        ScrollView {
+            if selectedWardrobe == nil {
+                Text("Please select a wardrobe")
+                    .foregroundColor(.secondary)
+                    .padding()
+                    .frame(maxWidth: .infinity)
+            } else if closetItems.isEmpty {
+                emptyItemsState
+                    .frame(maxWidth: .infinity)
+            } else {
+                LazyVGrid(columns: gridColumns, spacing: 1) {
+                    ForEach(closetItems, id: \.objectID) { item in
+                        let selected = isOnCanvas(item)
+                        ZStack(alignment: .topTrailing) {
+                            Button {
+                                toggleCanvasMembership(item)
+                            } label: {
+                                ItemView(item: item)
+                                    .border(selected ? Color.blue : Color.clear, width: 2)
+                            }
+                            .buttonStyle(.plain)
+
+                            if selected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(.blue)
+                                    .font(.system(size: 20))
+                                    .padding(4)
+                            }
+                        }
+                        // Re-evaluate selection chrome when canvas membership changes.
+                        .id("\(item.objectID.uriRepresentation().absoluteString)-\(selected)-\(canvasItemCount)")
+                    }
+                }
+            }
+        }
+        .frame(maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var addedItemsContent: some View {
+        if canvasItems.isEmpty {
+            addedEmptyState
+        } else {
+            ScrollView {
+                LazyVGrid(columns: gridColumns, spacing: 1) {
+                    ForEach(canvasItems, id: \.objectID) { canvasItem in
+                        ZStack(alignment: .topTrailing) {
+                            Button {
+                                onSelectCanvasItem?(canvasItem)
+                            } label: {
+                                ItemView(item: canvasItem)
+                            }
+                            .buttonStyle(.plain)
+
+                            GridItemRemoveButton(
+                                accessibilityLabel: "Remove item from outfit"
+                            ) {
+                                itemToRemove = canvasItem
+                                showRemoveConfirmation = true
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+
+    private var emptyItemsState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "tshirt")
+                .font(.system(size: 40))
+                .foregroundColor(.secondary)
+            Text(hasActiveItemFilters ? "No matching items" : "No items")
+                .font(.headline)
+                .foregroundColor(.secondary)
+            Text(
+                hasActiveItemFilters
+                    ? "Try adjusting your filters or search."
+                    : "This wardrobe doesn’t have any items yet."
+            )
+            .font(.subheadline)
+            .foregroundColor(.secondary)
+            .multilineTextAlignment(.center)
+        }
+        .padding()
+    }
+
+    private var addedEmptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "tshirt")
+                .font(.system(size: 40))
+                .foregroundColor(.secondary)
+            Text("No added items")
+                .font(.headline)
+                .foregroundColor(.secondary)
+            Text("Switch to Wardrobe to add items to this outfit.")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var selectionHeader: some View {
+        SelectionPanelHeader(
+            title: wardrobeTitle,
+            onTitleTap: wardrobeTitleTap
+        )
     }
 
     private var selectionActionsBar: some View {
@@ -266,6 +364,19 @@ struct OutfitItemSelectionView: View {
             activeFilterCount: filterModel.activeFilterCount,
             backgroundColor: Color(UIColor.secondarySystemBackground)
         )
+    }
+
+    private func applyInitialSheetTab() {
+        guard showsSheetTabPicker else {
+            sheetTab = .wardrobe
+            return
+        }
+        sheetTab = initialSheetTab ?? .added
+    }
+
+    private func itemDisplayName(_ item: Item) -> String {
+        let trimmed = (item.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Untitled Item" : trimmed
     }
 
     private func bootstrapWardrobeIfNeeded() {
@@ -316,6 +427,20 @@ struct OutfitItemSelectionView: View {
         isSearchFocused = false
     }
 
+    private func syncSelectedWardrobeToItemTypeSegment() {
+        let targetType = itemTypeSegment == .wishlist ? "wishlist" : "closet"
+        if let selected = selectedWardrobe,
+           (selected.type ?? "").lowercased() == targetType {
+            return
+        }
+        let targetWardrobes = allWardrobes.filter {
+            ($0.type ?? "").lowercased() == targetType &&
+            $0.isSoftDeleted != true &&
+            (currentUserId == nil || $0.userId == currentUserId)
+        }
+        selectedWardrobe = WardrobeBootstrap.primaryWardrobe(in: targetWardrobes)
+    }
+
     private func fetchClosetItems() {
         guard let userId = currentUserId, !userId.isEmpty else {
             closetItems = []
@@ -323,14 +448,16 @@ struct OutfitItemSelectionView: View {
         }
 
         let targetWardrobeType: String
-        if wardrobeType == "wishlist" {
+        if let selected = selectedWardrobe {
+            targetWardrobeType = (selected.type ?? "").lowercased() == "wishlist" ? "wishlist" : "closet"
+        } else if wardrobeType == "wishlist" {
             targetWardrobeType = itemTypeSegment == .wishlist ? "wishlist" : "closet"
         } else {
-            targetWardrobeType = "closet"
+            targetWardrobeType = itemTypeSegment == .wishlist ? "wishlist" : "closet"
         }
 
         let targetWardrobes = allWardrobes.filter {
-            $0.type == targetWardrobeType &&
+            ($0.type ?? "").lowercased() == targetWardrobeType &&
             $0.isSoftDeleted != true &&
             $0.userId == userId
         }
@@ -379,10 +506,18 @@ struct OutfitItemSelectionView: View {
 
         do {
             let results = try viewContext.fetch(request)
-            closetItems = results.filter { !isOnCanvas($0) }
+            closetItems = results
         } catch {
             print("❌ Failed to fetch items: \(error)")
             closetItems = []
+        }
+    }
+
+    private func toggleCanvasMembership(_ item: Item) {
+        if isOnCanvas(item) {
+            onRemoveFromCanvas(item)
+        } else {
+            onAddItem(item)
         }
     }
 }

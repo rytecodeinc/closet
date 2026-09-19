@@ -215,6 +215,36 @@ class UserProfileRepository {
         SyncService.shared.syncUserProfileIfNeeded(profile)
     }
 
+    /// Updates the user's date of birth. Pass `nil` to clear.
+    /// - Parameter syncToCloud: When false (download from Supabase), skip upload.
+    func updateBirthday(_ birthday: Date?, userId: String? = nil, syncToCloud: Bool = true) throws {
+        let profile = getOrCreateProfile(userId: userId)
+        let next = birthday.map { ProfileBirthdayFormatting.startOfDayUTC(for: $0) }
+        let current = profile.birthday.map { ProfileBirthdayFormatting.startOfDayUTC(for: $0) }
+        if current == next {
+            if let userId = userId, !userId.isEmpty, profile.userId != userId {
+                profile.userId = userId
+                guard context.hasChanges else { return }
+                try context.save()
+            }
+            return
+        }
+
+        profile.birthday = next
+        profile.updatedAt = Date()
+
+        if let userId = userId, !userId.isEmpty {
+            profile.userId = userId
+        }
+
+        guard context.hasChanges else { return }
+        try context.save()
+
+        if syncToCloud {
+            SyncService.shared.syncUserProfileIfNeeded(profile)
+        }
+    }
+
     /// Updates the user's profile style tags (max 3, catalog values only).
     func updateStyleTags(_ tags: [ProfileStyleTag], userId: String? = nil) throws {
         let profile = getOrCreateProfile(userId: userId)
@@ -348,6 +378,7 @@ class UserProfileRepository {
                 // Clear user-specific data but keep the profile entity
                 profile.username = nil
                 profile.displayName = nil
+                profile.birthday = nil
                 profile.setStoredProfileAvatarURL(nil)
                 profile.userId = nil
                 profile.setValue(nil, forKey: "friendCount")
@@ -367,4 +398,140 @@ class UserProfileRepository {
         }
     }
 }
+
+// MARK: - Birthday text formatting / parsing (Edit Profile)
+
+enum ProfileBirthdayFormatting {
+    private static var gregorianUTC: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }
+
+    private static func formatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.calendar = gregorianUTC
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    static func displayString(from date: Date) -> String {
+        formatter("MM/dd/yyyy").string(from: startOfDayUTC(for: date))
+    }
+
+    static func storageString(from date: Date) -> String {
+        formatter("yyyy-MM-dd").string(from: startOfDayUTC(for: date))
+    }
+
+    /// Parses a `yyyy-MM-dd` value from Supabase `date` columns.
+    static func parseStorageDate(_ string: String) -> Date? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // Postgres date may arrive as full ISO timestamp — take date prefix when needed.
+        let datePart = String(trimmed.prefix(10))
+        guard let date = formatter("yyyy-MM-dd").date(from: datePart) else { return nil }
+        let day = startOfDayUTC(for: date)
+        return isValidDateOfBirth(day) ? day : nil
+    }
+
+    static func startOfDayUTC(for date: Date) -> Date {
+        gregorianUTC.startOfDay(for: date)
+    }
+
+    static func monthAndDay(from date: Date) -> (month: Int, day: Int) {
+        let calendar = gregorianUTC
+        let day = startOfDayUTC(for: date)
+        return (
+            month: calendar.component(.month, from: day),
+            day: calendar.component(.day, from: day)
+        )
+    }
+
+    /// Builds a storage date from month/day (year is fixed; profile UI only shows month/day).
+    static func date(month: Int, day: Int) -> Date? {
+        var components = DateComponents()
+        components.calendar = gregorianUTC
+        components.timeZone = TimeZone(secondsFromGMT: 0)
+        components.year = 2000
+        components.month = month
+        components.day = day
+        guard let date = components.date else { return nil }
+        let dayStart = startOfDayUTC(for: date)
+        // Reject invalid combos (e.g. Feb 31 → Calendar may overflow).
+        guard gregorianUTC.component(.month, from: dayStart) == month,
+              gregorianUTC.component(.day, from: dayStart) == day else {
+            return nil
+        }
+        return dayStart
+    }
+
+    static func daysInMonth(_ month: Int) -> Int {
+        var components = DateComponents()
+        components.calendar = gregorianUTC
+        components.timeZone = TimeZone(secondsFromGMT: 0)
+        components.year = 2000
+        components.month = month
+        components.day = 1
+        guard let date = components.date,
+              let range = gregorianUTC.range(of: .day, in: .month, for: date) else {
+            return 31
+        }
+        return range.count
+    }
+
+    static func monthSymbol(for month: Int) -> String {
+        let symbols = formatter("MMMM").monthSymbols ?? []
+        let index = month - 1
+        guard symbols.indices.contains(index) else { return "\(month)" }
+        return symbols[index]
+    }
+
+    /// Parses common DOB text. Empty / whitespace → `nil` (clear). Invalid → throws.
+    static func parseDateOfBirth(_ text: String) throws -> Date? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let formats = ["MM/dd/yyyy", "M/d/yyyy", "yyyy-MM-dd", "MM-dd-yyyy", "M-d-yyyy"]
+        var parsed: Date?
+        for format in formats {
+            if let date = formatter(format).date(from: trimmed) {
+                parsed = startOfDayUTC(for: date)
+                break
+            }
+        }
+        guard let date = parsed else {
+            throw ProfileBirthdayError.invalidFormat
+        }
+        guard isValidDateOfBirth(date) else {
+            throw ProfileBirthdayError.outOfRange
+        }
+        return date
+    }
+
+    static func isValidDateOfBirth(_ date: Date) -> Bool {
+        let calendar = gregorianUTC
+        let today = calendar.startOfDay(for: Date())
+        let day = startOfDayUTC(for: date)
+        guard day <= today else { return false }
+        guard let earliest = calendar.date(byAdding: .year, value: -130, to: today) else { return false }
+        return day >= earliest
+    }
+}
+
+enum ProfileBirthdayError: LocalizedError {
+    case invalidFormat
+    case outOfRange
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidFormat:
+            return "Enter a valid birthday as MM/DD/YYYY."
+        case .outOfRange:
+            return "Birthday must be a past date."
+        }
+    }
+}
+
 
