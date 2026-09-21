@@ -1,0 +1,38 @@
+---
+description: Event Detail transparent toolbar + content-relative hero/base background split (no lightAccent leak)
+globs: "**/EventDetail*.swift"
+alwaysApply: false
+---
+
+# Event Detail — transparent toolbar + scroll-relative background
+
+Proven in `EventDetailLayoutPrototypeView`. Keep when porting to real Event Detail.
+
+## Goal
+
+- Navigation toolbar stays **transparent** (`.toolbarBackground(.hidden)` + clear `UINavigationBarAppearance`).
+- Under the bar at rest: theme `lightAccent` (top of hero).
+- After scroll: theme `base` shows through — **no fixed `lightAccent` leak**.
+
+## Do (content-relative split)
+
+Scroll content owns the colors; they move with the hero:
+
+1. **Top band (scrolls away)**
+   - Solid `lightAccent` spacer with height = top safe area (status + nav), so color sits under the transparent toolbar.
+   - Hero cover block with background gradient `lightAccent` → `base` (top → bottom).
+   - ScrollView `.ignoresSafeArea(edges: .top)` so the spacer can sit under the bar.
+2. **Bottom band**
+   - From theme/privacy and below: solid `base`.
+3. **Page chrome**
+   - Scroll/page background = `base` (what shows through the bar once the hero is gone).
+
+## Don’t
+
+- Opaque / scroll-linked `.toolbarBackground(.visible)` with `lightAccent`/`base` swapping on the nav bar.
+- Fixed full-screen `lightAccent` behind the bar (leaks when scrolled).
+- Drawing a taller hero gradient above layout bounds and hoping ScrollView won’t clip — include the under-bar region **as scroll content** instead.
+
+## Overlay note
+
+Title scrim on the lower hero fades into `base` (with light text on that scrim). Do not replace the hero `lightAccent` → `base` gradient with a flat `lightAccent` fill.
