@@ -36,6 +36,10 @@ struct ItemAddView: View {
     @State private var showMultiImagePicker: Bool = false
     @State private var multiPickedImages: [UIImage] = []
     @State private var showBulkCameraImport = false
+    @State private var showAddByURLSheet = false
+    @State private var addByURLText = ""
+    @State private var isRemovingShareBackground = false
+    @State private var addByURLError: String? = nil
 
     // KEY FIX: Drafts is now a sheet, not a navigation push
     @State private var showingDraftsSheet = false
@@ -75,14 +79,24 @@ struct ItemAddView: View {
     @State private var showingDraftSaveAlert = false
 
     // Original init for backward compatibility (creates dummy coordinator)
-    init(parentContext: NSManagedObjectContext, selectedWardrobe: Wardrobe?, initialURL: URL? = nil, initialImage: UIImage? = nil, sessionAccountId: String? = nil) {
+    init(
+        parentContext: NSManagedObjectContext,
+        selectedWardrobe: Wardrobe?,
+        initialURL: URL? = nil,
+        initialImage: UIImage? = nil,
+        initialTitle: String? = nil,
+        sessionAccountId: String? = nil,
+        appliesBackgroundRemovalToShareImages: Bool = false
+    ) {
         let authUserId = sessionAccountId ?? SupabaseService.shared.currentUser?.id.uuidString
         _vm = StateObject(wrappedValue: ItemAddViewModel(
             parentContext: parentContext,
             selectedWardrobe: selectedWardrobe,
             initialURL: initialURL,
             initialImage: initialImage,
-            authUserId: authUserId
+            initialTitle: initialTitle,
+            authUserId: authUserId,
+            appliesBackgroundRemovalToShareImages: appliesBackgroundRemovalToShareImages
         ))
         _queueCoordinator = ObservedObject(wrappedValue: ImageQueueCoordinator())
     }
@@ -282,6 +296,17 @@ struct ItemAddView: View {
                 }
             )
         }
+        .sheet(isPresented: $showAddByURLSheet) {
+            addByURLSheet
+        }
+        .alert("Couldn't Add from URL", isPresented: Binding(
+            get: { addByURLError != nil },
+            set: { if !$0 { addByURLError = nil } }
+        )) {
+            Button("OK", role: .cancel) { addByURLError = nil }
+        } message: {
+            Text(addByURLError ?? "")
+        }
         .alert("Add Item?", isPresented: $showMissingWarning) {
             Button("Proceed", role: .none) { persistAndDismiss() }
             Button("Keep Editing", role: .cancel) { }
@@ -311,22 +336,38 @@ struct ItemAddView: View {
             purgeRetiredBackPhotosIfNeeded()
             initializeSelectedImageType()
             if let initialImage = vm.initialImage {
-                print("📸 ItemAddView: Received initial cropped image from queue")
-                replaceFrontImage(with: initialImage)
+                print("📸 ItemAddView: Received initial image from share / queue")
+                if vm.appliesBackgroundRemovalToShareImages {
+                    Task { await applyShareImageWithBackgroundRemoval(initialImage) }
+                } else {
+                    replaceFrontImage(with: initialImage)
+                }
             } else {
                 print("📸 ItemAddView: No initial image provided")
             }
+            if let initialTitle = vm.initialTitle, !initialTitle.isEmpty {
+                vm.draftItem.name = initialTitle
+            }
             if let initialURL = vm.initialURL {
                 print("🔗 ItemAddView: Received initial URL from share sheet: \(initialURL)")
-                Task { await vm.extractAndApplyMetadata() }
+                // Prefer Link Presentation handoff from the chooser; only scrape when we have nothing.
+                if vm.hasShareLinkHandoff {
+                    vm.applyPurchaseLink(from: initialURL)
+                } else {
+                    Task { await vm.extractAndApplyMetadata() }
+                }
             }
         }
         .overlay {
-            if vm.isExtractingMetadata {
-                ProgressView("Extracting product details...")
-                    .padding()
-                    .background(Color(.systemBackground).opacity(0.9))
-                    .cornerRadius(10)
+            if vm.isExtractingMetadata || isRemovingShareBackground {
+                ProgressView(
+                    isRemovingShareBackground
+                        ? "Removing background…"
+                        : (vm.metadataExtractionStatus ?? "Fetching product…")
+                )
+                .padding()
+                .background(Color(.systemBackground).opacity(0.9))
+                .cornerRadius(10)
             }
         }
     }
@@ -445,11 +486,15 @@ struct ItemAddView: View {
     @ViewBuilder
     private func heroImagePlaceholder(for type: ImageType) -> some View {
         if type == .front, getImage(for: .worn) == nil {
-            ZStack(alignment: .bottomLeading) {
+            ZStack(alignment: .bottom) {
                 heroSingleTapPlaceholder(for: .front)
-                addMultipleButton
-                    .padding(.leading, 14)
-                    .padding(.bottom, 14)
+                HStack {
+                    addMultipleButton
+                    Spacer(minLength: 0)
+                    addByURLButton
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
             }
             .frame(width: screenWidth, height: screenWidth)
         } else {
@@ -471,6 +516,95 @@ struct ItemAddView: View {
         .buttonStyle(.plain)
         .foregroundStyle(.blue)
         .accessibilityLabel("Auto-add multiple items from camera or library")
+    }
+
+    private var addByURLButton: some View {
+        Button {
+            addByURLText = ""
+            showAddByURLSheet = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "link")
+                    .imageScale(.large)
+                Text("Add by URL")
+                    .font(.subheadline)
+            }
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.blue)
+        .accessibilityLabel("Add item by pasting a product URL")
+    }
+
+    private var addByURLSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://…", text: $addByURLText)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textContentType(.URL)
+                    Button("Paste from Clipboard") {
+                        if let pasted = UIPasteboard.general.string?
+                            .trimmingCharacters(in: .whitespacesAndNewlines),
+                           !pasted.isEmpty {
+                            addByURLText = pasted
+                        }
+                    }
+                } footer: {
+                    Text("Paste a product page link to fill photo, name, brand, and price when available.")
+                }
+            }
+            .navigationTitle("Add by URL")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        showAddByURLSheet = false
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add") {
+                        submitAddByURL()
+                    }
+                    .disabled(normalizedProductURL(from: addByURLText) == nil)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+        .onAppear {
+            addByURLText = ""
+        }
+    }
+
+    private func submitAddByURL() {
+        guard let url = normalizedProductURL(from: addByURLText) else {
+            addByURLError = "Enter a valid URL."
+            return
+        }
+        showAddByURLSheet = false
+        addByURLText = ""
+        Task {
+            let succeeded = await vm.extractAndApplyMetadata(from: url)
+            if !succeeded {
+                addByURLError = "Couldn’t extract product details from that link. Try another URL or add the item manually."
+            }
+        }
+    }
+
+    private func normalizedProductURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           url.host != nil {
+            return url
+        }
+        if trimmed.contains("."), let url = URL(string: "https://\(trimmed)"), url.host != nil {
+            return url
+        }
+        return nil
     }
 
     private func heroSingleTapPlaceholder(for type: ImageType) -> some View {
@@ -668,24 +802,21 @@ struct ItemAddView: View {
     
     // MARK: - Replace Image Functions
 
+    /// Share-extension / deep-link images: Vision cutout, then same front-photo pipeline as cropper.
+    private func applyShareImageWithBackgroundRemoval(_ image: UIImage) async {
+        await MainActor.run { isRemovingShareBackground = true }
+        let visionInput = image.resizeForStorage(maxDimension: 2048) ?? image
+        let cutout = await BackgroundRemovalService.removeBackground(from: visionInput)
+        // Same 1:1 subject-fit as grid thumbnails / bulk import so hero `.fill` does not crop the garment.
+        let framed = cutout.squareAspectFitSubjectInSquare(side: 1200)
+        await replaceFrontImageSync(with: framed)
+        await MainActor.run { isRemovingShareBackground = false }
+    }
+
     private func replaceFrontImage(with image: UIImage) {
         ItemPhotoSlot.deleteMatching(in: vm.draftItem, slot: "front", context: vm.childContext)
         Task {
             let processedData = await processImageForStorage(image)
-            if vm.draftItem.category == nil {
-                print("🔍 Analyzing user-selected image with Vision for category classification...")
-                do {
-                    let visionResult = try await VisionAnalysisService.shared.analyzeCategory(from: image)
-                    if let suggestedCategory = visionResult.suggestedCategory {
-                        await MainActor.run {
-                            vm.setCategory(name: suggestedCategory)
-                            print("✅ Vision suggested category: \(suggestedCategory) (confidence: \(visionResult.confidence))")
-                        }
-                    }
-                } catch {
-                    print("⚠️ Vision analysis failed: \(error.localizedDescription)")
-                }
-            }
             await MainActor.run {
                 let newPhoto = Photo(context: vm.childContext)
                 ItemPhotoSlot.configureReplacedPhoto(
@@ -732,16 +863,6 @@ struct ItemAddView: View {
             ItemPhotoSlot.deleteMatching(in: vm.draftItem, slot: "front", context: vm.childContext)
         }
         let processedData = await processImageForStorage(image)
-        if vm.draftItem.category == nil {
-            do {
-                let visionResult = try await VisionAnalysisService.shared.analyzeCategory(from: image)
-                if let suggestedCategory = visionResult.suggestedCategory {
-                    await MainActor.run { vm.setCategory(name: suggestedCategory) }
-                }
-            } catch {
-                print("⚠️ Vision analysis failed: \(error.localizedDescription)")
-            }
-        }
         await MainActor.run {
             let newPhoto = Photo(context: vm.childContext)
             ItemPhotoSlot.configureReplacedPhoto(
@@ -1028,10 +1149,20 @@ final class ItemAddViewModel: ObservableObject {
     @Published var draftItem: Item
     @Published var photoRefreshToken = UUID()
     @Published var isExtractingMetadata = false
+    @Published var metadataExtractionStatus: String? = nil
 
     let selectedWardrobeObjectID: NSManagedObjectID?
     let initialURL: URL?
     let initialImage: UIImage?
+    let initialTitle: String?
+    /// When true (share → Closet/Wishlist add), Vision background removal runs on handoff / scraped product images.
+    let appliesBackgroundRemovalToShareImages: Bool
+
+    /// True when the share chooser already supplied Link Presentation title and/or image.
+    var hasShareLinkHandoff: Bool {
+        let hasTitle = !(initialTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasTitle || initialImage != nil
+    }
     /// Captured on the main actor when the view model is created; used where `selectedWardrobe.userId` may be nil.
     private let authUserId: String?
     /// Wardrobes assigned at init / draft load; used to detect user edits in SetWardrobeView.
@@ -1062,9 +1193,19 @@ final class ItemAddViewModel: ObservableObject {
         return current != baselineWardrobeObjectIDs
     }
     
-    init(parentContext: NSManagedObjectContext, selectedWardrobe: Wardrobe?, initialURL: URL? = nil, initialImage: UIImage? = nil, authUserId: String? = nil) {
+    init(
+        parentContext: NSManagedObjectContext,
+        selectedWardrobe: Wardrobe?,
+        initialURL: URL? = nil,
+        initialImage: UIImage? = nil,
+        initialTitle: String? = nil,
+        authUserId: String? = nil,
+        appliesBackgroundRemovalToShareImages: Bool = false
+    ) {
         self.initialURL = initialURL
         self.initialImage = initialImage
+        self.initialTitle = initialTitle
+        self.appliesBackgroundRemovalToShareImages = appliesBackgroundRemovalToShareImages
         self.selectedWardrobeObjectID = selectedWardrobe?.objectID
         self.authUserId = authUserId
         
@@ -1106,6 +1247,8 @@ final class ItemAddViewModel: ObservableObject {
     init(parentContext: NSManagedObjectContext, existingDraft: Item, authUserId: String? = nil) {
         self.initialURL = nil
         self.initialImage = nil
+        self.initialTitle = nil
+        self.appliesBackgroundRemovalToShareImages = false
         self.selectedWardrobeObjectID = (existingDraft.wardrobes?.anyObject() as? Wardrobe)?.objectID
         self.authUserId = authUserId
 
@@ -1352,22 +1495,45 @@ final class ItemAddViewModel: ObservableObject {
     
     // MARK: - Metadata Extraction
     
-    func extractAndApplyMetadata() async {
-        guard let url = initialURL else { return }
-        await MainActor.run { isExtractingMetadata = true }
+    @discardableResult
+    func extractAndApplyMetadata() async -> Bool {
+        guard let url = initialURL else { return false }
+        return await extractAndApplyMetadata(from: url)
+    }
+
+    @discardableResult
+    func extractAndApplyMetadata(from url: URL) async -> Bool {
+        await MainActor.run {
+            isExtractingMetadata = true
+            metadataExtractionStatus = "Fetching product…"
+        }
         do {
             let metadata = try await ProductMetadataService.shared.fetchMetadata(from: url)
-            var fetchedImage: UIImage?
+
+            // 1) Image first so the hero can update before attribute fields.
             if let imageURL = metadata.imageURL {
+                await MainActor.run { metadataExtractionStatus = "Loading photo…" }
                 print("📸 Attempting to fetch image from: \(imageURL)")
                 do {
                     let imageData = try await ProductMetadataService.shared.fetchImageData(from: imageURL)
-                    guard let image = UIImage(data: imageData) else {
-                        await MainActor.run { applyMetadata(metadata, visionCategory: nil); isExtractingMetadata = false }
-                        return
+                    if let image = UIImage(data: imageData) {
+                        let imageForFront: UIImage
+                        if appliesBackgroundRemovalToShareImages {
+                            await MainActor.run { metadataExtractionStatus = "Removing background…" }
+                            let visionInput = image.resizeForStorage(maxDimension: 2048) ?? image
+                            let cutout = await BackgroundRemovalService.removeBackground(from: visionInput)
+                            imageForFront = cutout.squareAspectFitSubjectInSquare(side: 1200)
+                        } else {
+                            imageForFront = image
+                        }
+                        await MainActor.run {
+                            setPrimaryImageFromURL(image: imageForFront, originalData: imageData)
+                            // Let the hero paint before attributes land.
+                            isExtractingMetadata = false
+                            metadataExtractionStatus = nil
+                        }
+                        await Task.yield()
                     }
-                    fetchedImage = image
-                    await MainActor.run { setPrimaryImageFromURL(image: image, originalData: imageData) }
                 } catch let error as ProductMetadataService.MetadataError {
                     switch error {
                     case .invalidImageData(let message): print("❌ Invalid image data: \(message)")
@@ -1379,31 +1545,27 @@ final class ItemAddViewModel: ObservableObject {
                     print("❌ Failed to fetch image: \(error.localizedDescription)")
                 }
             }
-            
-            var visionCategory: String? = nil
-            if let image = fetchedImage {
-                do {
-                    let visionResult = try await VisionAnalysisService.shared.analyzeCategory(from: image)
-                    let combined = VisionAnalysisService.shared.combineCategorySources(urlCategory: metadata.category, visionResult: visionResult)
-                    visionCategory = combined.category
-                } catch {
-                    print("⚠️ Vision analysis failed: \(error.localizedDescription)")
-                }
+
+            // 2) Name / brand / price / link (no Vision category).
+            await MainActor.run {
+                applyMetadata(metadata)
+                isExtractingMetadata = false
+                metadataExtractionStatus = nil
             }
-            
-            await MainActor.run { applyMetadata(metadata, visionCategory: visionCategory); isExtractingMetadata = false }
+            return true
         } catch {
-            await MainActor.run { isExtractingMetadata = false }
+            await MainActor.run {
+                isExtractingMetadata = false
+                metadataExtractionStatus = nil
+            }
             print("❌ Failed to extract metadata: \(error)")
+            return false
         }
     }
     
-    private func applyMetadata(_ metadata: ProductMetadata, visionCategory: String?) {
+    private func applyMetadata(_ metadata: ProductMetadata) {
         if let title = metadata.title, !title.isEmpty { draftItem.name = title }
         if let brandName = metadata.brand, !brandName.isEmpty { setBrand(name: brandName) }
-        if let categoryName = visionCategory ?? VisionAnalysisService.shared.normalizeCategoryFromURL(metadata.category), !categoryName.isEmpty {
-            setCategory(name: categoryName)
-        }
         if let priceAmount = metadata.price {
             let price = Price(context: childContext)
             if let originalPriceString = metadata.priceString, !originalPriceString.isEmpty {
@@ -1419,10 +1581,15 @@ final class ItemAddViewModel: ObservableObject {
             price.currency = metadata.priceCurrency ?? "USD"
             draftItem.price = price
         }
+        applyPurchaseLink(from: metadata.sourceURL)
+    }
+
+    /// Attaches the shared product URL as a purchase link without re-scraping the page.
+    func applyPurchaseLink(from url: URL) {
         let link = Link(context: childContext)
         link.id = UUID()
-        link.url = metadata.sourceURL
-        link.name = extractWebsiteName(from: metadata.sourceURL)
+        link.url = url
+        link.name = extractWebsiteName(from: url)
         link.itemLinkType = .purchase
         link.item = draftItem
     }

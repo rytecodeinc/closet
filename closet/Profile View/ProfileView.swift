@@ -76,13 +76,15 @@ struct ProfileView: View {
     private static let profileHeaderTopPadding: CGFloat = 8
     /// Matches the default vertical padding formerly on the wardrobe bar’s top edge.
     private static let wardrobeBarEdgePadding: CGFloat = 16
-    /// Bottom padding under avatar/actions only; outfit-of-the-day row owns the gap above the wardrobe bar.
-    private static let profileHeaderBottomPadding: CGFloat = 16
-    /// Days shown in the outfit-of-the-day strip (today … today+n-1).
-    private static let outfitOfTheDayDayCount = 3
+    /// Clear space under the WARDROBE/CALENDAR underline before the wardrobe picker (wardrobe tab only).
+    private static let wardrobeTabUnderlineSpacing: CGFloat = 16
+    /// Bottom padding under avatar/actions before the calendar section.
+    private static let profileHeaderBottomPadding: CGFloat = 24
     /// Gap between avatar row and display name.
     private static let profileHeaderNameTopPadding: CGFloat = 8
     private static let profileHeaderActionIconSize: CGFloat = 20
+    /// Matches navigation-bar toolbar SF Symbol size (UIBarButtonItem ~22pt).
+    private static let profileHeaderToolbarIconSize: CGFloat = 22
     /// Full header template (bio/tags/location/socials/Sizes flanking) — see `.cursor/rules/profile-header-full-template-deferred.mdc`.
 
     @State private var refreshToken = UUID()
@@ -105,11 +107,28 @@ struct ProfileView: View {
     @State private var showOtherUserProfileOptionsDialog = false
     @State private var canShowRedress = false
     @State private var isRedressOutfitPresented = false
+    @State private var redressPreselectedEventBinding: RedressEventBinding? = nil
+    /// Bumps other-user upcoming schedule reload after Redress send.
+    @State private var remoteUpcomingRefreshID = UUID()
+    /// Reloads own-profile pending event invites after accept/decline.
+    @State private var pendingInvitesRefreshID = UUID()
+    /// Optimistic pending flags until `get_redress_target_events` returns.
+    @State private var optimisticPendingRedressEventIds: Set<UUID> = []
     @State private var remoteGridRefreshToken = UUID()
     @State private var remoteGridPreferredTab = "Items"
     @State private var ownEmptyGridPreferredTab = "Items"
-    // Deferred: other-user WARDROBE/CALENDAR tab — see `.cursor/rules/other-user-profile-calendar-deferred.mdc`
-    // @State private var otherUserContentTab = "WARDROBE"
+    /// Calendar nested scroll uses Items/Outfits pager API; only the Items page is shown.
+    @State private var ownCalendarNestedTab = "Items"
+    @State private var otherUserCalendarNestedTab = "Items"
+    // Own / other-user section tabs (WARDROBE default).
+    @State private var otherUserContentTab = "WARDROBE"
+    @State private var ownProfileContentTab = "WARDROBE"
+    /// Child context for OOTD “saved as items” preview draft (discarded on pop).
+    @State private var ootdOutfitPreviewContext: NSManagedObjectContext?
+    @State private var showProfileOotdFullScreen = false
+    @State private var profileOotdFullscreenCollage: UIImage?
+    @State private var profileOotdFullscreenWorn: UIImage?
+    @State private var profileOotdFullscreenPage = 0
     @State private var lastOwnFriendshipRefreshAt: Date?
 
     private var isViewingOtherUser: Bool {
@@ -367,13 +386,6 @@ struct ProfileView: View {
         if item.value(forKey: "isSoftDeleted") as? Bool == true { return false }
         return true
     }
-    
-    private func wardrobeTypeLabel(for wardrobe: Wardrobe) -> String {
-        switch wardrobe.type?.lowercased() {
-        case "wishlist": return "Wishlist"
-        default: return "Closet"
-        }
-    }
 
     private var profileWardrobeNavigationTitle: String {
         selectedProfileWardrobe?.name ?? "Wardrobes"
@@ -383,8 +395,8 @@ struct ProfileView: View {
         guard currentUserId != nil else { return }
 
         if let selected = selectedProfileWardrobe {
-            let stillValid = friendVisibleUserClosets.contains(where: { $0.objectID == selected.objectID })
-                || friendVisibleUserWishlists.contains(where: { $0.objectID == selected.objectID })
+            let stillValid = userClosets.contains(where: { $0.objectID == selected.objectID })
+                || userWishlists.contains(where: { $0.objectID == selected.objectID })
             if !stillValid {
                 selectedProfileWardrobe = nil
             }
@@ -439,22 +451,20 @@ struct ProfileView: View {
         showWardrobesSheet = false
     }
     
-    private func wardrobeSubtitle(for wardrobe: Wardrobe) -> String {
-        let type = wardrobeTypeLabel(for: wardrobe)
+    private func wardrobeItemCountLabel(for wardrobe: Wardrobe) -> String {
         let n = nonDraftItemCount(for: wardrobe)
-        let countPart = n == 1 ? "1 item" : "\(n) items"
-        return "\(type) · \(countPart)"
+        return n == 1 ? "1 item" : "\(n) items"
     }
 
     /// Closet / wishlist picker + lists — shown in the Wardrobes sheet (production only).
-    /// Private wardrobes are omitted so the owner sees the same set a friend would.
+    /// Owner sees every wardrobe, including private; other-user profiles stay friend-visible only.
     private var profileWardrobesSheetContent: some View {
         VStack(spacing: 0) {
             SelectionPanelHeader(title: "Wardrobes") {
                 Picker("", selection: $selectedProfileWardrobeTab) {
-                    Text("Closet (\(friendVisibleUserClosets.count))")
+                    Text("Closet (\(userClosets.count))")
                         .tag("Closet")
-                    Text("Wishlist (\(friendVisibleUserWishlists.count))")
+                    Text("Wishlist (\(userWishlists.count))")
                         .tag("Wishlist")
                 }
                 .pickerStyle(.segmented)
@@ -463,9 +473,9 @@ struct ProfileView: View {
 
             Group {
                 if selectedProfileWardrobeTab == "Closet" {
-                    profileWardrobePage(wardrobes: friendVisibleUserClosets, emptyNoun: "closets")
+                    profileWardrobePage(wardrobes: userClosets, emptyNoun: "closets")
                 } else {
-                    profileWardrobePage(wardrobes: friendVisibleUserWishlists, emptyNoun: "wishlists")
+                    profileWardrobePage(wardrobes: userWishlists, emptyNoun: "wishlists")
                 }
             }
         }
@@ -490,31 +500,35 @@ struct ProfileView: View {
                     Button {
                         selectProfileWardrobe(wardrobe)
                     } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: wardrobe.wardrobeVisibility.iconName)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22, alignment: .center)
-                                .accessibilityLabel(wardrobe.wardrobeVisibility.menuLabel)
+                        HStack(spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: wardrobe.wardrobeVisibility.iconName)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel(wardrobe.wardrobeVisibility.menuLabel)
 
-                            VStack(alignment: .leading, spacing: 4) {
                                 Text(wardrobe.name ?? "Untitled")
                                     .fontWeight(selectedProfileWardrobe?.objectID == wardrobe.objectID ? .bold : .regular)
                                     .foregroundStyle(.primary)
-                                Text(wardrobeSubtitle(for: wardrobe))
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                    .lineLimit(1)
                             }
-                            Spacer(minLength: 0)
+
+                            Spacer(minLength: 8)
+
+                            Text(wardrobeItemCountLabel(for: wardrobe))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+
                             if selectedProfileWardrobe?.objectID == wardrobe.objectID {
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(.blue)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .listRowInsets(EdgeInsets(top: 10, leading: 20, bottom: 10, trailing: 20))
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                 }
             }
         }
@@ -529,12 +543,11 @@ struct ProfileView: View {
             || (ownsNavigationStack && !navigationPath.isEmpty)
     }
 
-    /// Own-profile ItemGridView fills the screen and owns nav toolbar items (same as Closet).
+    /// Own-profile tabbed root fills the screen and owns nav toolbar items (stable across WARDROBE/CALENDAR).
     private var profileItemGridOwnsNavigationToolbar: Bool {
         !isViewingOtherUser
             && appCapabilities.tier != .testflight
             && appCapabilities.showsWishlistTab
-            && selectedProfileWardrobe != nil
     }
 
     var body: some View {
@@ -570,6 +583,14 @@ struct ProfileView: View {
             .sheet(isPresented: $isProfileLibraryPickerPresented) {
                 profileLibraryPickerSheet
             }
+            .fullScreenCover(isPresented: $showProfileOotdFullScreen) {
+                OutfitFullScreenView(
+                    collageImage: profileOotdFullscreenCollage,
+                    wornImage: profileOotdFullscreenWorn,
+                    selectedPageIndex: $profileOotdFullscreenPage,
+                    isPresented: $showProfileOotdFullScreen
+                )
+            }
             .toolbar {
                 if isViewingOtherUser {
                     otherUserProfileToolbar()
@@ -597,9 +618,6 @@ struct ProfileView: View {
                 isPresented: $showOtherUserProfileOptionsDialog,
                 titleVisibility: .visible
             ) {
-                Button("Share Profile") {
-                    // Share action TBD
-                }
                 Button("Block User", role: .destructive) {}
                 Button("Report User", role: .destructive) {}
                 Button("Cancel", role: .cancel) {}
@@ -628,7 +646,7 @@ struct ProfileView: View {
             }
             .task(id: viewedProfile?.userId) {
                 guard isViewingOtherUser, appCapabilities.enablesCloudSync else { return }
-                // otherUserContentTab = "WARDROBE" // deferred: other-user-profile-calendar-deferred.mdc
+                otherUserContentTab = "WARDROBE"
                 hydrateOtherUserProfileFromCacheIfNeeded()
                 async let wardrobes: Void = loadRemoteWardrobes()
                 async let social: Void = loadViewedUserSocialMetadata()
@@ -657,6 +675,17 @@ struct ProfileView: View {
     @ViewBuilder
     private func profileRouteDestination(_ route: ProfileRoute) -> some View {
         switch route {
+        case .wardrobeStats:
+            WardrobeStatsView()
+        case .ownedItem(let uriString):
+            if let item = managedProfileItem(forURI: uriString) {
+                ItemDetailView(item: item, isReadOnly: false)
+                    .environment(\.managedObjectContext, viewContext)
+            } else {
+                Text("Item unavailable")
+            }
+        case .ownedOutfit(let uriString):
+            profileOwnedOutfitDestination(uriString: uriString)
         case .settings:
             SettingsView(navigationPath: $navigationPath)
         case .attributePreferences:
@@ -683,13 +712,17 @@ struct ProfileView: View {
         case .eventInvite(let eventId):
             EventInviteeView(
                 eventId: eventId,
-                tabBarHideState: tabBarHideState
+                tabBarHideState: tabBarHideState,
+                onResolved: {
+                    pendingInvitesRefreshID = UUID()
+                }
             )
         case .users:
             UsersView(tabBarHideState: tabBarHideState, navigationPath: $navigationPath)
-        case .friends(let userId, let followersCount, let followingCount, let initialSegment):
+        case .friends(let userId, let friendsCount, let followersCount, let followingCount, let initialSegment):
             FriendsView(
                 userId: userId,
+                friendsCount: friendsCount,
                 followersCount: followersCount,
                 followingCount: followingCount,
                 initialSegment: initialSegment,
@@ -697,9 +730,12 @@ struct ProfileView: View {
                 navigationPath: $navigationPath
             )
         case .friendsList(let userId):
-            FriendsListView(
+            FriendsView(
                 userId: userId,
-                emptyMessage: "You don’t have any friends yet. Add friends from Users.",
+                friendsCount: displayedFriendsCount,
+                followersCount: displayedFollowersCount,
+                followingCount: displayedFollowingCount,
+                initialSegment: .friends,
                 tabBarHideState: tabBarHideState,
                 navigationPath: $navigationPath
             )
@@ -727,7 +763,7 @@ struct ProfileView: View {
             )
         case .readOnlyOutfit(let ownerUserId, let wardrobeId, let outfit, let wardrobeType, let ownerProfile):
             if outfit.isPendingSuggestion {
-                PendingOutfitDetailView(
+                RedressDetailView(
                     recipientUserId: ownerUserId,
                     wardrobeId: wardrobeId,
                     suggestionSummary: outfit,
@@ -775,7 +811,7 @@ struct ProfileView: View {
                 selectedWardrobe: selectedProfileWardrobe
             )
         case .pendingRedress(let destination):
-            PendingOutfitDetailView(
+            RedressDetailView(
                 recipientUserId: destination.recipientUserId,
                 wardrobeId: destination.wardrobeId,
                 suggestionSummary: destination.suggestionSummary,
@@ -796,7 +832,7 @@ struct ProfileView: View {
                     event: event,
                     navigationPath: $navigationPath,
                     initialWardrobe: nil,
-                    deleteEmptyOotdDraftOnDismiss: true,
+                    deleteEmptyOotdDraftOnDismiss: !EventTripDayWardrobe.hasWardrobeContent(event),
                     onItemsFilter: {
                         navigationPath.append(ProfileRoute.profileOotdItemsFilter)
                     },
@@ -834,6 +870,14 @@ struct ProfileView: View {
         return try? viewContext.existingObject(with: objectID) as? Event
     }
 
+    private func managedProfileItem(forURI uriString: String) -> Item? {
+        guard let url = URL(string: uriString),
+              let objectID = viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url) else {
+            return nil
+        }
+        return try? viewContext.existingObject(with: objectID) as? Item
+    }
+
     private func quickAddProfileOotd(for date: Date) {
         let day = Calendar.current.startOfDay(for: date)
         let event = Event(context: viewContext)
@@ -860,6 +904,131 @@ struct ProfileView: View {
         refreshToken = UUID()
     }
 
+    /// Opens wardrobe selection for an existing day OOTD so the user can change what they’re wearing.
+    private func replaceProfileOotd(_ event: Event) {
+        guard event.isOutfitOfTheDay else { return }
+        if event.objectID.isTemporaryID {
+            do {
+                try viewContext.obtainPermanentIDs(for: [event])
+                try viewContext.save()
+            } catch {
+                print("⚠️ Failed to prepare OOTD for replace: \(error.localizedDescription)")
+                return
+            }
+        }
+        appendProfileRoute(.profileOotdItems(eventURI: event.objectID.uriRepresentation().absoluteString))
+    }
+
+    /// Upcoming schedule empty wardrobe: same items/outfit picker as OOTD replace / Event Add wearing.
+    private func openUpcomingEventWardrobeSelection(_ event: Event, wardrobeDay: Date) {
+        let target: Event
+        if event.spansMultipleCalendarDays {
+            guard let userId = event.userId ?? authSession.userId?.uuidString, !userId.isEmpty else { return }
+            guard let dayEvent = EventTripDayWardrobe.dayOOTD(
+                forParent: event,
+                day: wardrobeDay,
+                userId: userId,
+                in: viewContext,
+                createIfNeeded: true
+            ) else { return }
+            dayEvent.eventVisibility = event.eventVisibility
+            target = dayEvent
+        } else {
+            target = event
+        }
+
+        if target.objectID.isTemporaryID {
+            do {
+                try viewContext.obtainPermanentIDs(for: [target])
+                try viewContext.save()
+            } catch {
+                print("⚠️ Failed to prepare event for wardrobe selection: \(error.localizedDescription)")
+                return
+            }
+        }
+
+        appendProfileRoute(.profileOotdItems(eventURI: target.objectID.uriRepresentation().absoluteString))
+    }
+
+    /// OOTD cell “View Outfit”: full-screen collage/worn (same as Outfit Detail hero tap).
+    @MainActor
+    private func openProfileOotdOutfit(_ event: Event) {
+        discardOotdOutfitPreviewContext()
+        profileOotdFullscreenCollage = nil
+        profileOotdFullscreenWorn = nil
+        profileOotdFullscreenPage = 0
+
+        var collage = event.ootdFullScreenCollageImage
+        let worn = event.ootdFullScreenWornImage
+
+        // Items-only OOTD: build a temporary auto-grid collage when no outfit image exists.
+        if collage == nil || (event.primaryOotdOutfit?.image == nil && !EventTripDayWardrobe.looseItems(on: event).isEmpty) {
+            let items = EventTripDayWardrobe.looseItems(on: event)
+            if !items.isEmpty,
+               let userId = event.userId ?? authSession.userId?.uuidString,
+               !userId.isEmpty {
+                let child = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+                child.parent = viewContext
+                child.automaticallyMergesChangesFromParent = true
+                let childItems = items.compactMap { item -> Item? in
+                    try? child.existingObject(with: item.objectID) as? Item
+                }
+                if let draft = OutfitAutoGridMaterializer.draftAutoGridOutfit(
+                    from: childItems,
+                    userId: userId,
+                    in: child
+                ),
+                   let data = draft.image,
+                   let uiImage = UIImage(data: data) {
+                    collage = uiImage
+                }
+                child.rollback()
+            }
+        }
+
+        guard collage != nil || worn != nil else { return }
+        profileOotdFullscreenCollage = collage
+        profileOotdFullscreenWorn = worn
+        showProfileOotdFullScreen = true
+    }
+
+    private func discardOotdOutfitPreviewContext() {
+        guard let child = ootdOutfitPreviewContext else { return }
+        child.rollback()
+        ootdOutfitPreviewContext = nil
+    }
+
+    @ViewBuilder
+    private func profileOwnedOutfitDestination(uriString: String) -> some View {
+        let moc = ootdOutfitPreviewContext ?? viewContext
+        if let outfit = managedProfileOutfit(forURI: uriString, in: moc) {
+            OutfitDetailView(outfit: outfit, isReadOnly: false)
+                .environment(\.managedObjectContext, moc)
+                .id(outfit.objectID)
+                .onDisappear {
+                    guard let child = ootdOutfitPreviewContext else { return }
+                    if outfit.isDraft == true {
+                        child.rollback()
+                    }
+                    ootdOutfitPreviewContext = nil
+                }
+        } else {
+            Text("Outfit unavailable")
+                .onAppear { discardOotdOutfitPreviewContext() }
+        }
+    }
+
+    private func managedProfileOutfit(
+        forURI uriString: String,
+        in context: NSManagedObjectContext
+    ) -> Outfit? {
+        guard let url = URL(string: uriString),
+              let objectID = context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url) else {
+            return nil
+        }
+        return try? context.existingObject(with: objectID) as? Outfit
+    }
+
     private var profileWithDestinations: some View {
         // Nested other-user profiles join the root NavigationStack — do not re-register
         // root path destinations or they fight Friends → profile.
@@ -879,13 +1048,6 @@ struct ProfileView: View {
         profileRootStack
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(UIColor.systemBackground))
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if isViewingOtherUser
-                    && appCapabilities.enablesFriendsAndSharing
-                    && !isRedressOutfitPresented {
-                    otherUserRedressBottomBar
-                }
-            }
             .navigationTitle(profileScreenNavigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(Color(UIColor.systemBackground), for: .navigationBar)
@@ -900,13 +1062,20 @@ struct ProfileView: View {
             OutfitAddView(
                 redressRecipient: profile,
                 preselectedWardrobeType: selectedRemoteWardrobe?.wardrobeType ?? "closet",
-                preselectedWardrobeId: selectedRemoteWardrobe?.id
+                preselectedWardrobeId: selectedRemoteWardrobe?.id,
+                preselectedEventBinding: redressPreselectedEventBinding
             ) {
+                let sentBinding = redressPreselectedEventBinding
+                if let eventId = sentBinding?.eventId {
+                    optimisticPendingRedressEventIds.insert(eventId)
+                }
                 if let ownerId = viewedProfile?.userId {
                     supabaseService.invalidateWardrobeGridOutfitsCache(forUserId: ownerId)
                 }
                 remoteGridRefreshToken = UUID()
                 remoteGridPreferredTab = "Outfits"
+                remoteUpcomingRefreshID = UUID()
+                redressPreselectedEventBinding = nil
             }
         }
     }
@@ -961,57 +1130,11 @@ struct ProfileView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(.horizontal)
-        } else if appCapabilities.showsWishlistTab, let selectedWardrobe = selectedProfileWardrobe {
-            ItemGridView(
-                filterModel: profileFilterModel,
-                outfitFilterModel: profileOutfitFilterModel,
-                wardrobeType: (selectedWardrobe.type ?? "closet").lowercased(),
-                selectedWardrobe: selectedWardrobe,
-                isReadOnly: true,
-                showsProfilePendingRedressSuggestions: true,
-                isInSelectionMode: $isProfileItemGridInSelectionMode,
-                isDetailNavigationActive: $isProfileGridDetailNavigationActive,
-                isTabActionsBarVisible: $isProfileFilterActionsVisible,
-                onOpenItemFilter: {
-                    appendProfileRoute(.itemFilter)
-                },
-                onOpenOutfitFilter: {
-                    appendProfileRoute(.outfitFilter)
-                },
-                onOpenPendingRedress: { destination in
-                    appendProfileRoute(.pendingRedress(destination))
-                },
-                onOpenProfileReadOnlyItem: { destination in
-                    appendProfileRoute(.readOnlyItem(destination))
-                },
-                tabBarHideState: tabBarHideState,
-                queueCoordinator: itemAddQueueCoordinator,
-                profileCollapsingHeader: {
-                    profileHeaderSection
-                },
-                profileStickyPrefix: {
-                    profileWardrobeBar
-                }
-            )
-            // Closet-style: toolbar on the leaf content that fills the nav stack,
-            // not only on the Profile wrapper (nested UIKit scroll otherwise wins).
-            .toolbar {
-                if !isProfileItemGridInSelectionMode {
-                    profileNavigationToolbar()
-                }
-            }
-            .id(selectedWardrobe.objectID)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         } else if appCapabilities.showsWishlistTab {
-            ownProfileEmptyPublicWardrobesContent
-                .toolbar {
-                    profileNavigationToolbar()
-                }
+            ownProfileTabbedRoot
         } else {
-            VStack(spacing: 0) {
-                profileHeaderSection
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            ownProfileTopChrome
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
     }
 
@@ -1033,21 +1156,205 @@ struct ProfileView: View {
     private var profileHeaderSection: some View {
         VStack(spacing: 0) {
             if isViewingOtherUser {
-                otherUserProfileHeaderSection
-                profileOutfitOfTheDayRow
+                otherUserTopChrome
             } else {
-                ownProfileHeaderSection
-                profileCalendarSection
-                profileWardrobeSectionHeader
+                ownProfileTopChrome
             }
         }
+    }
+
+    /// Avatar/actions + WARDROBE/CALENDAR tabs.
+    /// Keep height identical across tabs — wardrobe gap under the underline lives in sticky chrome
+    /// so switching to CALENDAR doesn’t remasure/jump the collapsing header.
+    private var ownProfileTopChrome: some View {
+        VStack(spacing: 0) {
+            ownProfileHeaderSection
+            profileSectionTabBar(selectedTab: $ownProfileContentTab)
+        }
+    }
+
+    /// Other-user: header (share + counts) → Redress → WARDROBE/CALENDAR tabs (parity with own).
+    private var otherUserTopChrome: some View {
+        VStack(spacing: 0) {
+            otherUserProfileHeaderSection
+            if appCapabilities.enablesFriendsAndSharing {
+                otherUserRedressButton
+                    .padding(.horizontal)
+                    .padding(.bottom, Self.otherUserHeaderActionsVerticalSpacing)
+            }
+            profileSectionTabBar(selectedTab: $otherUserContentTab)
+        }
+    }
+
+    /// Own profile: one nested-scroll leaf owns the toolbar. WARDROBE/CALENDAR only swaps
+    /// sticky + under-tab content inside that leaf (collapsing header stays mounted).
+    private var ownProfileTabbedRoot: some View {
+        Group {
+            if let selectedWardrobe = selectedProfileWardrobe {
+                ItemGridView(
+                    filterModel: profileFilterModel,
+                    outfitFilterModel: profileOutfitFilterModel,
+                    wardrobeType: (selectedWardrobe.type ?? "closet").lowercased(),
+                    selectedWardrobe: selectedWardrobe,
+                    isReadOnly: true,
+                    showsProfilePendingRedressSuggestions: true,
+                    isInSelectionMode: $isProfileItemGridInSelectionMode,
+                    isDetailNavigationActive: $isProfileGridDetailNavigationActive,
+                    isTabActionsBarVisible: $isProfileFilterActionsVisible,
+                    onOpenItemFilter: {
+                        appendProfileRoute(.itemFilter)
+                    },
+                    onOpenOutfitFilter: {
+                        appendProfileRoute(.outfitFilter)
+                    },
+                    onOpenPendingRedress: { destination in
+                        appendProfileRoute(.pendingRedress(destination))
+                    },
+                    onOpenProfileReadOnlyItem: { destination in
+                        appendProfileRoute(.readOnlyItem(destination))
+                    },
+                    tabBarHideState: tabBarHideState,
+                    queueCoordinator: itemAddQueueCoordinator,
+                    profileCollapsingHeader: {
+                        ownProfileTopChrome
+                    },
+                    profileStickyPrefix: {
+                        // Spacer under tab underline so wardrobe button isn’t flush (sticky-only;
+                        // must not live in collapsing header or CALENDAR remasure jumps).
+                        VStack(spacing: 0) {
+                            Color.clear
+                                .frame(height: Self.wardrobeTabUnderlineSpacing)
+                                .accessibilityHidden(true)
+                            profileWardrobeBar
+                        }
+                    },
+                    profileSectionContentTab: $ownProfileContentTab,
+                    profileCalendarPage: {
+                        ownProfileCalendarBody
+                    }
+                )
+                .id(selectedWardrobe.objectID)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else {
+                ownProfileEmptyPublicWardrobesContent
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // Leaf that fills the nav stack owns toolbar (nested UIKit scroll otherwise wins).
+        .toolbar {
+            if !isProfileItemGridInSelectionMode {
+                profileNavigationToolbar()
+            }
+        }
+    }
+
+    /// Calendar tab body only (header/tabs live in the shared collapsing chrome).
+    private var ownProfileCalendarBody: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 0) {
+                profileCalendarSection
+                ProfileUpcomingEventsSchedule(
+                    ownerUserId: authSession.userId?.uuidString,
+                    pendingInvitesRefreshID: pendingInvitesRefreshID,
+                    onAddWardrobe: { event, day in
+                        openUpcomingEventWardrobeSelection(event, wardrobeDay: day)
+                    },
+                    onOpenInvite: { eventId in
+                        appendProfileRoute(.eventInvite(eventId: eventId))
+                    }
+                )
+                .padding(.bottom, 24)
+            }
+        }
+        .background(Color(.systemBackground))
+    }
+
+    /// Other-user calendar body only (header/tabs stay in shared collapsing chrome).
+    private var otherUserCalendarBody: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 0) {
+                profileCalendarSection
+                ProfileUpcomingEventsSchedule(
+                    ownerUserId: viewedProfile?.userId.uuidString,
+                    remoteRecipientId: viewedProfile?.userId,
+                    allowsRedress: isRedressHeaderActionEnabled,
+                    remoteRefreshID: remoteUpcomingRefreshID,
+                    optimisticPendingEventIds: optimisticPendingRedressEventIds,
+                    onRedressEvent: { binding in
+                        redressPreselectedEventBinding = binding
+                        isRedressOutfitPresented = true
+                    }
+                )
+                .padding(.bottom, 24)
+            }
+        }
+        .background(Color(.systemBackground))
+    }
+
+    /// Slack-style section tabs: half-width each, blue selected + sliding underline.
+    private func profileSectionTabBar(selectedTab: Binding<String>) -> some View {
+        let tabs = ["WARDROBE", "CALENDAR"]
+        return VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                ForEach(tabs, id: \.self) { tab in
+                    let isSelected = selectedTab.wrappedValue == tab
+                    Button {
+                        // Avoid animating heavy wardrobe/calendar layer opacity; underline animates below.
+                        selectedTab.wrappedValue = tab
+                    } label: {
+                        Text(tab)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(isSelected ? .blue : .gray)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(tab)
+                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+
+            GeometryReader { geo in
+                let tabWidth = geo.size.width / CGFloat(tabs.count)
+                let selectedIndex = CGFloat(tabs.firstIndex(of: selectedTab.wrappedValue) ?? 0)
+                Rectangle()
+                    .fill(Color.blue)
+                    .frame(width: tabWidth, height: 2)
+                    .offset(x: tabWidth * selectedIndex)
+                    .animation(.spring(response: 0.32, dampingFraction: 0.86), value: selectedTab.wrappedValue)
+            }
+            .frame(height: 2)
+            .padding(.horizontal, 16)
+
+            Divider()
+        }
+        .background(Color(.systemBackground))
     }
 
     private var profileCalendarSection: some View {
         ProfileCalendarStripView(
             onQuickAddOotd: quickAddProfileOotd,
+            onViewOotd: openProfileOotdOutfit,
+            onReplaceOotd: replaceProfileOotd,
             viewerIsOwner: !isViewingOtherUser,
-            viewerIsFriend: isFriendWithViewedUser || isMutualFriendWithViewedUser || isFollowingViewedUser
+            viewerIsFriend: isFriendWithViewedUser || isMutualFriendWithViewedUser || isFollowingViewedUser,
+            calendarOwnerUserId: isViewingOtherUser
+                ? viewedProfile?.userId.uuidString
+                : authSession.userId?.uuidString,
+            allowsRedress: isViewingOtherUser && isRedressHeaderActionEnabled,
+            onRedressOotdDay: { date, existingOotd in
+                redressPreselectedEventBinding = RedressEventBinding(
+                    eventId: existingOotd?.id,
+                    proposedDate: Calendar.current.startOfDay(for: date),
+                    targetKind: .ootd,
+                    displayName: Event.ootdDisplayName,
+                    hasWearingWardrobe: false
+                )
+                isRedressOutfitPresented = true
+            }
         )
         .id(refreshToken)
     }
@@ -1068,30 +1375,7 @@ struct ProfileView: View {
         .padding(.bottom, bottomPadding)
     }
 
-    /// Other-user placeholder day cards (today … today+2).
-    private var profileOutfitOfTheDayRow: some View {
-        let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
-        let days: [Date] = (0..<Self.outfitOfTheDayDayCount).compactMap {
-            calendar.date(byAdding: .day, value: $0, to: today)
-        }
-
-        return HStack(alignment: .top, spacing: 8) {
-            ForEach(days, id: \.self) { date in
-                ProfileOutfitOfTheDayCard(
-                    date: date,
-                    allowsAddingPhoto: !isViewingOtherUser
-                )
-                    .frame(maxWidth: .infinity)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.bottom, Self.wardrobeBarEdgePadding)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Outfit of the day")
-    }
-
-    /// Own-profile header: avatar left; display name + edit; share + URL; Followers / Following.
+    /// Own-profile header: avatar left; display name + edit; URL; Friends / birthday.
     /// Full template (bio/tags/location/socials/etc.) — `.cursor/rules/profile-header-full-template-deferred.mdc`.
     @ViewBuilder
     private var ownProfileHeaderSection: some View {
@@ -1099,7 +1383,7 @@ struct ProfileView: View {
             ownProfileAvatarWithPhotoTap
 
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     Text(displayNameForHeader)
                         .font(.headline.weight(.semibold))
                         .multilineTextAlignment(.leading)
@@ -1110,6 +1394,7 @@ struct ProfileView: View {
                         appendProfileRoute(.editProfile)
                     } label: {
                         Image(systemName: "pencil")
+                            .font(.system(size: Self.profileHeaderToolbarIconSize))
                             .foregroundStyle(.blue)
                     }
                     .buttonStyle(.plain)
@@ -1118,25 +1403,13 @@ struct ProfileView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 2)
 
-                HStack(spacing: 6) {
-                    Button {
-                        // Share sheet for own profile — wire later.
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Share profile")
-
-                    Text("redress.me/\(profileUsernameText)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 2)
+                Text("redress.me/\(profileUsernameText)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 2)
 
                 ownProfileHeaderActionsRow
                     .padding(.top, 10)
@@ -1150,7 +1423,7 @@ struct ProfileView: View {
         .id(refreshToken)
     }
 
-    /// Friends (own profile), Followers, and Following — leading-aligned.
+    /// Friends (own profile) and birthday — leading-aligned.
     private var ownProfileHeaderActionsRow: some View {
         HStack(alignment: .bottom, spacing: 16) {
             if appCapabilities.enablesFriendsAndSharing {
@@ -1162,17 +1435,7 @@ struct ProfileView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Friends, \(displayedFriendsCount)")
 
-                profileFollowCountButton(
-                    title: "Followers",
-                    count: displayedFollowersCount,
-                    initialSegment: .followers
-                )
-
-                profileFollowCountButton(
-                    title: "Following",
-                    count: displayedFollowingCount,
-                    initialSegment: .following
-                )
+                profileHeaderBirthdayStack
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1180,36 +1443,39 @@ struct ProfileView: View {
     }
 
     private var displayedFriendsCount: Int {
-        supabaseService.cachedFriendCount ?? 0
+        if isViewingOtherUser {
+            if let userId = viewedProfile?.userId,
+               let cached = supabaseService.cachedViewedUserFriendCount(forUserId: userId) {
+                return cached
+            }
+            // Same mutual-friend heuristic as own profile / fetchFollowCounts.
+            return max(displayedFollowingCount, displayedFollowersCount)
+        }
+        return supabaseService.cachedFriendCount ?? 0
     }
 
     private func openOwnFriendsList() {
         guard let userId = authSession.userId else { return }
-        appendProfileRoute(.friendsList(userId: userId))
-    }
-
-    private func profileFollowCountButton(
-        title: String,
-        count: Int,
-        initialSegment: FriendsSegment
-    ) -> some View {
-        Button {
-            openFriendsList(initialSegment: initialSegment)
-        } label: {
-            ownProfileHeaderCountLabelStack(title: title, count: count)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(title), \(count)")
-    }
-
-    private func openFriendsList(initialSegment: FriendsSegment) {
-        guard let userId = displayedProfileUserId else { return }
         appendProfileRoute(
             .friends(
                 userId: userId,
+                friendsCount: displayedFriendsCount,
                 followersCount: displayedFollowersCount,
                 followingCount: displayedFollowingCount,
-                initialSegment: initialSegment
+                initialSegment: .friends
+            )
+        )
+    }
+
+    private func openViewedUserFriendsList() {
+        guard let userId = viewedProfile?.userId else { return }
+        appendProfileRoute(
+            .friends(
+                userId: userId,
+                friendsCount: displayedFriendsCount,
+                followersCount: displayedFollowersCount,
+                followingCount: displayedFollowingCount,
+                initialSegment: .friends
             )
         )
     }
@@ -1228,6 +1494,50 @@ struct ProfileView: View {
         }
         .foregroundStyle(.primary)
         .padding(.vertical, 8)
+    }
+
+    /// Day number + full month name (e.g. 13 / June). Placeholder when birthday unset.
+    private var profileHeaderBirthdayStack: some View {
+        let parts = ProfileBirthdayFormatting.monthAndDay(from: profileHeaderBirthdayDate)
+        let day = parts.day
+        let month = ProfileBirthdayFormatting.monthSymbol(for: parts.month)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("\(day)")
+                .font(.system(size: Self.profileHeaderActionIconSize, weight: .semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(height: Self.profileHeaderActionIconSize, alignment: .leading)
+            Text(month)
+                .font(.caption2)
+                .lineLimit(1)
+        }
+        .foregroundStyle(.primary)
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(profileHeaderBirthdayAccessibilityLabel)
+    }
+
+    /// Own profile uses saved birthday; other users / unset → 13 Jun placeholder.
+    private var profileHeaderBirthdayDate: Date {
+        if !isViewingOtherUser, let birthday = userProfile?.birthday {
+            return ProfileBirthdayFormatting.startOfDayUTC(for: birthday)
+        }
+        return Self.profileHeaderBirthdayPlaceholder
+    }
+
+    private var profileHeaderBirthdayAccessibilityLabel: String {
+        let parts = ProfileBirthdayFormatting.monthAndDay(from: profileHeaderBirthdayDate)
+        let month = ProfileBirthdayFormatting.monthSymbol(for: parts.month)
+        if !isViewingOtherUser, userProfile?.birthday != nil {
+            return "Birthday, \(month) \(parts.day)"
+        }
+        return "Birthday not set"
+    }
+
+    /// Default display when birthday is unset (13 June).
+    private static var profileHeaderBirthdayPlaceholder: Date {
+        ProfileBirthdayFormatting.date(month: 6, day: 13) ?? Date()
     }
 
     private func ownProfileHeaderIconLabelStack(
@@ -1292,7 +1602,7 @@ struct ProfileView: View {
     /// Gap between display name ↔ action buttons, and action buttons ↔ wardrobe row.
     private static let otherUserHeaderActionsVerticalSpacing: CGFloat = 14
 
-    // MARK: - Other-user header (avatar left; Friends + Add Friend like own-profile actions)
+    // MARK: - Other-user header (matches own-profile chrome; Redress lives in top chrome above tabs)
 
     @ViewBuilder
     private var otherUserProfileHeaderSection: some View {
@@ -1300,11 +1610,25 @@ struct ProfileView: View {
             avatarImageContent(size: Self.profileHeaderAvatarSize)
 
             VStack(alignment: .leading, spacing: 0) {
-                Text(displayNameForHeader)
-                    .font(.headline.weight(.semibold))
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 2)
+                HStack(alignment: .center, spacing: 8) {
+                    Text(displayNameForHeader)
+                        .font(.headline.weight(.semibold))
+                        .multilineTextAlignment(.leading)
+
+                    Spacer(minLength: 0)
+
+                    Button {
+                        // Share sheet for other-user profile — wire later.
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.body)
+                            .foregroundStyle(.blue)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Share profile")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 2)
 
                 Text("redress.me/\(profileUsernameText)")
                     .font(.caption)
@@ -1328,66 +1652,43 @@ struct ProfileView: View {
         .id(refreshToken)
     }
 
-    /// Followers, Following, Add Friend / Remove — leading-aligned.
+    /// Friends and birthday — leading-aligned (add/remove friend lives in the toolbar).
     private var otherUserHeaderActionsRow: some View {
         HStack(alignment: .bottom, spacing: 16) {
-            profileFollowCountButton(
-                title: "Followers",
-                count: displayedFollowersCount,
-                initialSegment: .followers
-            )
+            Button {
+                openViewedUserFriendsList()
+            } label: {
+                ownProfileHeaderCountLabelStack(title: "Friends", count: displayedFriendsCount)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Friends, \(displayedFriendsCount)")
 
-            profileFollowCountButton(
-                title: "Following",
-                count: displayedFollowingCount,
-                initialSegment: .following
-            )
-
-            otherUserFriendshipButton
+            profileHeaderBirthdayStack
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var otherUserFriendshipButton: some View {
-        let title: String
-        let systemImage: String
-        let accessibility: String
-        let showsConnectedState: Bool
-
-        if isFollowingViewedUser || isMutualFriendWithViewedUser {
-            title = "Remove"
-            systemImage = "person.badge.minus"
-            accessibility = "Remove friend"
-            showsConnectedState = true
-        } else {
-            title = "Add Friend"
-            systemImage = "person.badge.plus"
-            accessibility = "Add friend"
-            showsConnectedState = false
-        }
-
+    private var otherUserFriendshipToolbarButton: some View {
+        let isConnected = isFollowingViewedUser || isMutualFriendWithViewedUser
         return Button {
-            if showsConnectedState {
+            if isConnected {
                 showRemoveFriendAlert = true
             } else {
                 Task { await sendFriendRequestToViewedUser() }
             }
         } label: {
-            ownProfileHeaderIconLabelStack(
-                title: title,
-                systemImage: systemImage
-            )
+            Image(systemName: "plus")
         }
-        .buttonStyle(.plain)
         .disabled(isUpdatingFriendship)
-        .accessibilityLabel(accessibility)
+        .accessibilityLabel(isConnected ? "Remove friend" : "Add friend")
     }
 
     private var otherUserRedressButton: some View {
         let enabled = isRedressHeaderActionEnabled
         return Button {
             guard enabled else { return }
+            redressPreselectedEventBinding = nil
             isRedressOutfitPresented = true
         } label: {
             otherUserOutlinedRedressHeaderButtonLabel(enabled: enabled)
@@ -1396,15 +1697,6 @@ struct ProfileView: View {
         .allowsHitTesting(enabled)
         .accessibilityLabel("Redress")
         .accessibilityHint(enabled ? "" : "Unavailable")
-    }
-
-    private var otherUserRedressBottomBar: some View {
-        otherUserRedressButton
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 10)
-            .frame(maxWidth: .infinity)
-            .background(Color(UIColor.systemBackground))
     }
 
     private func otherUserOutlinedRedressHeaderButtonLabel(enabled: Bool) -> some View {
@@ -1502,14 +1794,18 @@ struct ProfileView: View {
         // Do not place a custom `.principal` title — it often collapses the system
         // back button to a bare chevron (losing "< Friends"). Title comes from
         // `.navigationTitle` on `profileNavigationChrome`.
-        ToolbarItem(placement: .navigationBarTrailing) {
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
             Button {
                 showOtherUserProfileOptionsDialog = true
             } label: {
-                Image(systemName: "ellipsis")
-                    .rotationEffect(.degrees(90))
+                Image(systemName: "exclamationmark.bubble")
+                    .font(.subheadline)
             }
             .accessibilityLabel("More options")
+
+            if appCapabilities.enablesFriendsAndSharing {
+                otherUserFriendshipToolbarButton
+            }
         }
     }
 
@@ -1524,7 +1820,7 @@ struct ProfileView: View {
             .accessibilityLabel("Settings")
 
             Button {
-                // Wardrobe stats — wire later.
+                appendProfileRoute(.wardrobeStats)
             } label: {
                 Image(systemName: "chart.bar.xaxis")
             }
@@ -1581,137 +1877,150 @@ struct ProfileView: View {
                 .multilineTextAlignment(.center)
                 .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if preferredRemoteProfileWardrobe == nil {
-            otherUserEmptyPublicWardrobesContent
-        } else if let wardrobe = selectedRemoteWardrobe, let ownerId = viewedProfile?.userId {
-            RemoteProfileView(
-                ownerUserId: ownerId,
-                wardrobe: wardrobe,
-                ownerProfile: viewedProfile,
-                refreshToken: remoteGridRefreshToken,
-                preferredTab: $remoteGridPreferredTab,
-                tabBarHideState: tabBarHideState,
-                navigationPath: sharedNavigationPath,
-                profileCollapsingHeader: {
-                    profileHeaderSection
-                },
-                profileStickyPrefix: {
-                    // Deferred WARDROBE/CALENDAR tab row — other-user-profile-calendar-deferred.mdc
-                    // VStack(spacing: 0) {
-                    //     otherUserSectionTabBar
-                    //     remoteProfileWardrobeBar(wardrobe: wardrobe)
-                    // }
-                    remoteProfileWardrobeBar(wardrobe: wardrobe)
-                }
-            )
-            .id("\(wardrobe.id)-\(remoteGridRefreshToken.uuidString)")
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         } else {
-            ProgressView()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            otherUserTabbedRoot
         }
     }
 
-    /*
-    // MARK: Deferred — other-user WARDROBE / CALENDAR (other-user-profile-calendar-deferred.mdc)
-
-    private var otherUserSectionTabBar: some View {
-        UnderlineTabBar(
-            selectedTab: $otherUserContentTab,
-            tabs: ["WARDROBE", "CALENDAR"]
-        )
-        .padding(.horizontal, 14)
-        .padding(.bottom, 8)
-        .background(Color(.systemBackground))
-    }
-
-    private var otherUserCalendarContent: some View {
-        VStack(spacing: 0) {
-            profileHeaderSection
-            otherUserSectionTabBar
-            ScrollView(showsIndicators: false) {
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 2),
-                        GridItem(.flexible(), spacing: 2),
-                        GridItem(.flexible(), spacing: 2),
-                    ],
-                    spacing: 2
-                ) {
-                    ForEach(Self.otherUserCalendarPlaceholderEvents) { event in
-                        OtherUserPlaceholderEventCard(event: event)
+    /// Other-user: one nested-scroll leaf. WARDROBE/CALENDAR only swaps sticky + under-tab content.
+    private var otherUserTabbedRoot: some View {
+        Group {
+            if preferredRemoteProfileWardrobe == nil {
+                otherUserEmptyPublicWardrobesContent
+            } else if let wardrobe = selectedRemoteWardrobe, let ownerId = viewedProfile?.userId {
+                RemoteProfileView(
+                    ownerUserId: ownerId,
+                    wardrobe: wardrobe,
+                    ownerProfile: viewedProfile,
+                    refreshToken: remoteGridRefreshToken,
+                    preferredTab: $remoteGridPreferredTab,
+                    tabBarHideState: tabBarHideState,
+                    navigationPath: sharedNavigationPath,
+                    profileCollapsingHeader: {
+                        otherUserTopChrome
+                    },
+                    profileStickyPrefix: {
+                        VStack(spacing: 0) {
+                            Color.clear
+                                .frame(height: Self.wardrobeTabUnderlineSpacing)
+                                .accessibilityHidden(true)
+                            remoteProfileWardrobeBar(wardrobe: wardrobe)
+                        }
+                    },
+                    profileSectionContentTab: $otherUserContentTab,
+                    profileCalendarPage: {
+                        otherUserCalendarBody
                     }
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
+                )
+                .id("\(wardrobe.id)-\(remoteGridRefreshToken.uuidString)")
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(Color(.systemBackground))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color(.systemBackground))
     }
 
-    private static let otherUserCalendarPlaceholderEvents: [OtherUserPlaceholderEvent] = [
-        OtherUserPlaceholderEvent(day: "Friday", date: "14", time: "7:00 PM", location: "Downtown"),
-        OtherUserPlaceholderEvent(day: "Saturday", date: "15", time: "11:30 AM", location: "City Park"),
-        OtherUserPlaceholderEvent(day: "Sunday", date: "16", time: "6:00 PM", location: "Harbor"),
-    ]
-    */
-
-    /// Own profile with no public wardrobes: same nested chrome; wardrobe bar still opens the picker.
-    private var ownProfileEmptyPublicWardrobesContent: some View {
-        ProfileNestedScrollContainer(
-            selectedTab: $ownEmptyGridPreferredTab,
-            header: profileHeaderSection,
-            sticky: VStack(spacing: 0) {
-                profileWardrobeBar
-                Picker("", selection: $ownEmptyGridPreferredTab) {
-                    Text("Items (0)").tag("Items")
-                    Text("Outfits (0)").tag("Outfits")
+    /// Other-user profile with no public wardrobes: same UIKit nested chrome as a populated grid.
+    /// CALENDAR keeps this container mounted and only swaps sticky + pager content.
+    private var otherUserEmptyPublicWardrobesContent: some View {
+        let showsCalendar = otherUserContentTab == "CALENDAR"
+        return ProfileNestedScrollContainer(
+            selectedTab: showsCalendar ? $otherUserCalendarNestedTab : $remoteGridPreferredTab,
+            header: otherUserTopChrome,
+            sticky: Group {
+                if showsCalendar {
+                    Color.clear.frame(height: 0).accessibilityHidden(true)
+                } else {
+                    VStack(spacing: 0) {
+                        Color.clear
+                            .frame(height: Self.wardrobeTabUnderlineSpacing)
+                            .accessibilityHidden(true)
+                        remoteLockedClosetWardrobeBar
+                        Picker("", selection: $remoteGridPreferredTab) {
+                            Text("Items (0)").tag("Items")
+                            Text("Outfits (0)").tag("Outfits")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .disabled(true)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                        .background(Color(.systemBackground))
+                    }
+                    .background(Color(.systemBackground))
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .disabled(true)
-                .padding(.horizontal, 14)
-                .padding(.bottom, 8)
-                .background(Color(.systemBackground))
-            }
-            .background(Color(.systemBackground)),
-            itemsPage: emptyPublicWardrobeTabMessage,
-            outfitsPage: emptyPublicWardrobeTabMessage,
-            snapsHeaderCollapse: true
+            },
+            itemsPage: Group {
+                if showsCalendar {
+                    otherUserCalendarBody
+                } else {
+                    emptyPublicWardrobeTabMessage
+                }
+            },
+            outfitsPage: Group {
+                if showsCalendar {
+                    Color.clear.accessibilityHidden(true)
+                } else {
+                    emptyPublicWardrobeTabMessage
+                }
+            },
+            onRefresh: {
+                await loadRemoteWardrobes()
+            },
+            snapsHeaderCollapse: true,
+            isPagingEnabled: !showsCalendar
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Other-user profile with no public wardrobes: same UIKit nested chrome as a populated grid.
-    private var otherUserEmptyPublicWardrobesContent: some View {
-        ProfileNestedScrollContainer(
-            selectedTab: $remoteGridPreferredTab,
-            header: profileHeaderSection,
-            sticky: VStack(spacing: 0) {
-                // otherUserSectionTabBar // deferred: other-user-profile-calendar-deferred.mdc
-                remoteLockedClosetWardrobeBar
-                Picker("", selection: $remoteGridPreferredTab) {
-                    Text("Items (0)").tag("Items")
-                    Text("Outfits (0)").tag("Outfits")
+    /// Own profile with no public wardrobes: same nested chrome; wardrobe bar still opens the picker.
+    /// CALENDAR keeps this container mounted and only swaps sticky + pager content.
+    private var ownProfileEmptyPublicWardrobesContent: some View {
+        let showsCalendar = ownProfileContentTab == "CALENDAR"
+        return ProfileNestedScrollContainer(
+            selectedTab: showsCalendar ? $ownCalendarNestedTab : $ownEmptyGridPreferredTab,
+            header: ownProfileTopChrome,
+            sticky: Group {
+                if showsCalendar {
+                    Color.clear.frame(height: 0).accessibilityHidden(true)
+                } else {
+                    VStack(spacing: 0) {
+                        Color.clear
+                            .frame(height: Self.wardrobeTabUnderlineSpacing)
+                            .accessibilityHidden(true)
+                        profileWardrobeBar
+                        Picker("", selection: $ownEmptyGridPreferredTab) {
+                            Text("Items (0)").tag("Items")
+                            Text("Outfits (0)").tag("Outfits")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .disabled(true)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                        .background(Color(.systemBackground))
+                    }
+                    .background(Color(.systemBackground))
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .disabled(true)
-                .padding(.horizontal, 14)
-                .padding(.bottom, 8)
-                .background(Color(.systemBackground))
-            }
-            .background(Color(.systemBackground)),
-            itemsPage: emptyPublicWardrobeTabMessage,
-            outfitsPage: emptyPublicWardrobeTabMessage,
-            onRefresh: {
-                await loadRemoteWardrobes()
             },
-            snapsHeaderCollapse: true
+            itemsPage: Group {
+                if showsCalendar {
+                    ownProfileCalendarBody
+                } else {
+                    emptyPublicWardrobeTabMessage
+                }
+            },
+            outfitsPage: Group {
+                if showsCalendar {
+                    Color.clear.accessibilityHidden(true)
+                } else {
+                    emptyPublicWardrobeTabMessage
+                }
+            },
+            snapsHeaderCollapse: true,
+            isPagingEnabled: !showsCalendar
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1730,12 +2039,12 @@ struct ProfileView: View {
             Spacer(minLength: 0)
             HStack(spacing: 4) {
                 Image(systemName: WardrobeVisibility.private.iconName)
-                    .font(.profileSerif(.caption, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .accessibilityLabel(WardrobeVisibility.private.menuLabel)
 
                 Text("Closet")
-                    .font(.profileSerif(.headline, weight: .bold))
+                    .font(.headline)
                     .foregroundStyle(.primary)
             }
             Spacer(minLength: 0)
@@ -1753,7 +2062,7 @@ struct ProfileView: View {
             Spacer(minLength: 0)
             HStack(spacing: 4) {
                 Image(systemName: wardrobe.wardrobeVisibility.iconName)
-                    .font(.profileSerif(.caption, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .accessibilityLabel(wardrobe.wardrobeVisibility.menuLabel)
 
@@ -1763,9 +2072,9 @@ struct ProfileView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Text(wardrobe.name)
-                            .font(.profileSerif(.headline, weight: .bold))
+                            .font(.headline)
                         Image(systemName: "chevron.down")
-                            .font(.profileSerif(.caption))
+                            .font(.caption)
                     }
                 }
                 .buttonStyle(.plain)
@@ -1815,25 +2124,24 @@ struct ProfileView: View {
                         selectedRemoteWardrobe = wardrobe
                         showRemoteWardrobesSheet = false
                     } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(wardrobe.name)
-                                    .font(.profileSerif(.body, weight: selectedRemoteWardrobe?.id == wardrobe.id ? .bold : .regular))
-                                    .foregroundStyle(.primary)
-                                Text(wardrobe.wardrobeType == "wishlist" ? "Wishlist" : "Closet")
-                                    .font(.profileSerif(.subheadline))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 0)
+                        HStack(spacing: 8) {
+                            Text(wardrobe.name)
+                                .fontWeight(selectedRemoteWardrobe?.id == wardrobe.id ? .bold : .regular)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 8)
+
                             if selectedRemoteWardrobe?.id == wardrobe.id {
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(.blue)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .listRowInsets(EdgeInsets(top: 10, leading: 20, bottom: 10, trailing: 20))
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                 }
             }
         }
@@ -1921,6 +2229,10 @@ struct ProfileView: View {
                 setInitialRemoteWardrobe()
                 isLoadingRemoteWardrobes = false
             }
+            // Warm caches in the background so later wardrobe switches stay snappy.
+            Task {
+                await prefetchRemoteWardrobeGrids(userId: userId, wardrobes: wardrobes)
+            }
         } catch {
             await MainActor.run {
                 if !hasCachedWardrobes {
@@ -1929,6 +2241,35 @@ struct ProfileView: View {
                 }
                 remoteWardrobesError = error.localizedDescription
                 isLoadingRemoteWardrobes = false
+            }
+        }
+    }
+
+    /// Fetches visible item/outfit grids for each wardrobe into SupabaseService cache (no UI).
+    private func prefetchRemoteWardrobeGrids(userId: UUID, wardrobes: [VisibleWardrobe]) async {
+        guard !wardrobes.isEmpty else { return }
+        // Prefetch the selected wardrobe first, then the rest in parallel.
+        let ordered = wardrobes.sorted { lhs, rhs in
+            if lhs.id == selectedRemoteWardrobe?.id { return true }
+            if rhs.id == selectedRemoteWardrobe?.id { return false }
+            return false
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for wardrobe in ordered {
+                group.addTask { [supabaseService] in
+                    async let items = supabaseService.fetchVisibleWardrobeItems(
+                        userId: userId,
+                        wardrobeId: wardrobe.id,
+                        forceRefresh: false
+                    )
+                    async let outfits = supabaseService.fetchVisibleWardrobeOutfits(
+                        userId: userId,
+                        wardrobeId: wardrobe.id,
+                        forceRefresh: false
+                    )
+                    _ = try? await items
+                    _ = try? await outfits
+                }
             }
         }
     }
@@ -2158,110 +2499,623 @@ extension ProfileView {
 
 }
 
-// MARK: - Profile calendar strip (own profile header)
+// MARK: - Own-profile Calendar tab: upcoming schedule
 
-private struct ProfileCalendarDayEventBars {
-    let titles: [String]
-    let overflowCount: Int
+/// At-a-glance upcoming events (Event drawer–style rows with wardrobe thumbs when set).
+/// Other-user profiles load visible remote events and can open Redress pre-bound to a row.
+private struct ProfileUpcomingEventsSchedule: View {
+    let ownerUserId: String?
+    var remoteRecipientId: UUID? = nil
+    var allowsRedress: Bool = false
+    var remoteRefreshID: UUID = UUID()
+    var pendingInvitesRefreshID: UUID = UUID()
+    var optimisticPendingEventIds: Set<UUID> = []
+    var onRedressEvent: ((RedressEventBinding) -> Void)? = nil
+    /// Own profile: empty wardrobe → items/outfit picker for that event (or trip day).
+    var onAddWardrobe: ((Event, Date) -> Void)? = nil
+    /// Own profile: open pending event invite preview.
+    var onOpenInvite: ((UUID) -> Void)? = nil
+
+    @EnvironmentObject private var supabaseService: SupabaseService
+    @FetchRequest private var events: FetchedResults<Event>
+
+    @State private var remoteEvents: [RedressTargetEvent] = []
+    @State private var isLoadingRemote = false
+    @State private var remoteLoadError: String?
+    @State private var pendingInvites: [EventInvitePreview] = []
+    @State private var showPrivacyToast = false
+    @State private var privacyToastMessage = ""
+
+    private let calendar = Calendar.current
+    private static let maxEvents = 30
+
+    private let dayHeaderFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "EEEE, MMMM d"
+        return formatter
+    }()
+
+    private var usesRemoteEvents: Bool { remoteRecipientId != nil }
+
+    init(
+        ownerUserId: String?,
+        remoteRecipientId: UUID? = nil,
+        allowsRedress: Bool = false,
+        remoteRefreshID: UUID = UUID(),
+        pendingInvitesRefreshID: UUID = UUID(),
+        optimisticPendingEventIds: Set<UUID> = [],
+        onRedressEvent: ((RedressEventBinding) -> Void)? = nil,
+        onAddWardrobe: ((Event, Date) -> Void)? = nil,
+        onOpenInvite: ((UUID) -> Void)? = nil
+    ) {
+        self.ownerUserId = ownerUserId
+        self.remoteRecipientId = remoteRecipientId
+        self.allowsRedress = allowsRedress
+        self.remoteRefreshID = remoteRefreshID
+        self.pendingInvitesRefreshID = pendingInvitesRefreshID
+        self.optimisticPendingEventIds = optimisticPendingEventIds
+        self.onRedressEvent = onRedressEvent
+        self.onAddWardrobe = onAddWardrobe
+        self.onOpenInvite = onOpenInvite
+
+        let startOfToday = Calendar.current.startOfDay(for: Date())
+        let request: NSFetchRequest<Event> = Event.fetchRequest()
+        request.sortDescriptors = [NSSortDescriptor(keyPath: \Event.startDate, ascending: true)]
+        request.fetchLimit = Self.maxEvents * 2
+
+        let softDeleteFilter = NSPredicate(format: "isSoftDeleted != YES OR isSoftDeleted == nil")
+        let upcomingFilter = NSCompoundPredicate(orPredicateWithSubpredicates: [
+            NSPredicate(format: "endDate >= %@", startOfToday as NSDate),
+            NSPredicate(format: "endDate == nil AND startDate >= %@", startOfToday as NSDate),
+        ])
+        let userPredicate: NSPredicate
+        if remoteRecipientId != nil {
+            // Remote path ignores local Core Data; keep fetch empty.
+            userPredicate = NSPredicate(value: false)
+        } else if let uid = ownerUserId, !uid.isEmpty {
+            userPredicate = NSPredicate(format: "userId == %@", uid)
+        } else {
+            userPredicate = NSPredicate(value: false)
+        }
+        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            softDeleteFilter,
+            upcomingFilter,
+            userPredicate,
+        ])
+
+        _events = FetchRequest(fetchRequest: request)
+    }
+
+    /// Parent events only (trip day OOTDs fold into the parent row).
+    private var upcomingEvents: [Event] {
+        Array(
+            events
+                .filter { !$0.isTripLinkedDayOOTD }
+                .filter { isUpcomingEvent(start: $0.startDate, end: $0.endDate) }
+                .prefix(Self.maxEvents)
+        )
+    }
+
+    private var remoteUpcomingEvents: [RedressTargetEvent] {
+        Array(
+            remoteEvents
+                .filter { !$0.isSyntheticOotd }
+                .filter { isUpcomingEvent(start: $0.startDate, end: $0.endDate) }
+                .prefix(Self.maxEvents)
+        )
+    }
+
+    /// Timed events drop out once `end` is past; all-day events stay through their end calendar day.
+    private func isUpcomingEvent(start: Date?, end: Date?, now: Date = Date()) -> Bool {
+        guard let start else { return false }
+        let resolvedEnd = end ?? start
+        if isAllDayEvent(start: start, end: resolvedEnd) {
+            return calendar.startOfDay(for: resolvedEnd) >= calendar.startOfDay(for: now)
+        }
+        return resolvedEnd >= now
+    }
+
+    private func isAllDayEvent(start: Date, end: Date) -> Bool {
+        let startParts = calendar.dateComponents([.hour, .minute], from: start)
+        let endParts = calendar.dateComponents([.hour, .minute], from: end)
+        return (startParts.hour == 0 && startParts.minute == 0)
+            && (endParts.hour == 0 && endParts.minute == 0)
+    }
+
+    private var eventsByDay: [(day: Date, events: [Event])] {
+        let today = calendar.startOfDay(for: Date())
+        var grouped: [Date: [Event]] = [:]
+        for event in upcomingEvents {
+            let day = scheduleDay(for: event, today: today)
+            grouped[day, default: []].append(event)
+        }
+        return grouped.keys.sorted().map { day in
+            (day, grouped[day] ?? [])
+        }
+    }
+
+    private var remoteEventsByDay: [(day: Date, events: [RedressTargetEvent])] {
+        let today = calendar.startOfDay(for: Date())
+        var grouped: [Date: [RedressTargetEvent]] = [:]
+        for event in remoteUpcomingEvents {
+            let day = calendar.startOfDay(for: event.proposedDate ?? event.startDate ?? today)
+            grouped[day, default: []].append(event)
+        }
+        return grouped.keys.sorted().map { day in
+            (day, grouped[day] ?? [])
+        }
+    }
+
+    private var pendingInvitesByDay: [(day: Date, invites: [EventInvitePreview])] {
+        let today = calendar.startOfDay(for: Date())
+        var grouped: [Date: [EventInvitePreview]] = [:]
+        for invite in pendingInvites {
+            let day = calendar.startOfDay(for: invite.startDate ?? today)
+            grouped[day, default: []].append(invite)
+        }
+        return grouped.keys.sorted().map { day in
+            (day, grouped[day] ?? [])
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !usesRemoteEvents, !pendingInvites.isEmpty {
+                invitationsSection
+            }
+
+            Text("UPCOMING")
+                .font(.caption.weight(.semibold))
+                .foregroundColor(.gray)
+                .padding(.horizontal, 16)
+                .padding(.top, pendingInvites.isEmpty || usesRemoteEvents ? 8 : 16)
+                .padding(.bottom, 4)
+
+            if usesRemoteEvents {
+                remoteBody
+            } else {
+                localBody
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .top) {
+            if showPrivacyToast {
+                Text(privacyToastMessage)
+                    .font(.subheadline)
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.8))
+                    .clipShape(Capsule())
+                    .padding(.top, 4)
+                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .task(id: "\(remoteRecipientId?.uuidString ?? "nil")-\(remoteRefreshID.uuidString)") {
+            guard let remoteRecipientId else { return }
+            await loadRemoteEvents(recipientId: remoteRecipientId)
+        }
+        .task(id: pendingInvitesRefreshID) {
+            guard !usesRemoteEvents else { return }
+            await loadPendingInvites()
+        }
+    }
+
+    @ViewBuilder
+    private var invitationsSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("INVITATIONS")
+                .font(.caption.weight(.semibold))
+                .foregroundColor(.gray)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(pendingInvitesByDay, id: \.day) { group in
+                    dayHeader(group.day)
+
+                    ForEach(group.invites) { invite in
+                        Button {
+                            onOpenInvite?(invite.eventId)
+                        } label: {
+                            ProfilePendingInviteRow(preview: invite)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+
+                        if invite.id != group.invites.last?.id {
+                            Divider()
+                                .padding(.leading, 16)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var localBody: some View {
+        if upcomingEvents.isEmpty {
+            emptyUpcoming
+        } else {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(eventsByDay, id: \.day) { group in
+                    dayHeader(group.day)
+
+                    ForEach(group.events, id: \.objectID) { event in
+                        let day = wardrobeDay(for: event, scheduleDay: group.day)
+                        EventRowView(
+                            event: event,
+                            wardrobeDay: day,
+                            showsWornPicker: true,
+                            onAddWardrobe: onAddWardrobe.map { handler in
+                                { handler(event, day) }
+                            },
+                            allowsPrivacyEdit: true,
+                            onPrivacyChanged: { visibility in
+                                privacyToastMessage = "Privacy set to \(visibility.menuLabel)"
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    showPrivacyToast = true
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        showPrivacyToast = false
+                                    }
+                                }
+                            }
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+
+                        if event.objectID != group.events.last?.objectID {
+                            Divider()
+                                .padding(.leading, 16)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var remoteBody: some View {
+        if isLoadingRemote {
+            ProgressView()
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+        } else if let remoteLoadError {
+            Text(remoteLoadError)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .padding()
+                .frame(maxWidth: .infinity)
+        } else if remoteUpcomingEvents.isEmpty {
+            emptyUpcoming
+        } else {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(remoteEventsByDay, id: \.day) { group in
+                    dayHeader(group.day)
+
+                    ForEach(group.events) { event in
+                        let showsPending = event.hasViewerPendingSuggestion
+                            || (event.eventId.map { optimisticPendingEventIds.contains($0) } ?? false)
+                        ProfileRemoteUpcomingEventRow(
+                            event: event,
+                            allowsRedress: allowsRedress,
+                            showsPending: showsPending,
+                            onRedress: {
+                                onRedressEvent?(event.composeBinding)
+                            }
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+
+                        if event.id != group.events.last?.id {
+                            Divider()
+                                .padding(.leading, 16)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var emptyUpcoming: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "calendar")
+                .font(.system(size: 32))
+                .foregroundStyle(.secondary)
+            Text("No upcoming events")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+        .padding(.horizontal, 16)
+    }
+
+    private func dayHeader(_ day: Date) -> some View {
+        Text(dayHeaderFormatter.string(from: day))
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 6)
+    }
+
+    /// Day bucket for the schedule list (ongoing multi-day trips land on today).
+    private func scheduleDay(for event: Event, today: Date) -> Date {
+        guard let start = event.startDate else { return today }
+        let startDay = calendar.startOfDay(for: start)
+        if event.spansMultipleCalendarDays,
+           let end = event.endDate,
+           startDay <= today,
+           calendar.startOfDay(for: end) >= today {
+            return today
+        }
+        return startDay
+    }
+
+    private func wardrobeDay(for event: Event, scheduleDay: Date) -> Date {
+        if event.spansMultipleCalendarDays {
+            return scheduleDay
+        }
+        return calendar.startOfDay(for: event.startDate ?? scheduleDay)
+    }
+
+    private func loadRemoteEvents(recipientId: UUID) async {
+        await MainActor.run {
+            isLoadingRemote = true
+            remoteLoadError = nil
+        }
+        do {
+            let fetched = try await supabaseService.fetchRedressTargetEvents(recipientId: recipientId)
+            await MainActor.run {
+                remoteEvents = fetched
+                isLoadingRemote = false
+            }
+        } catch {
+            await MainActor.run {
+                remoteEvents = []
+                remoteLoadError = error.localizedDescription
+                isLoadingRemote = false
+            }
+        }
+    }
+
+    private func loadPendingInvites() async {
+        do {
+            let fetched = try await supabaseService.fetchMyPendingEventInvites()
+            await MainActor.run {
+                pendingInvites = fetched
+            }
+        } catch {
+            await MainActor.run {
+                pendingInvites = []
+            }
+        }
+    }
 }
 
-private enum ProfileCalendarResolver {
-    static let maxEventBarsPerDay = 2
-    static let eventBarHeight: CGFloat = 13
-    static let eventBarSpacing: CGFloat = 2
+private struct ProfilePendingInviteRow: View {
+    let preview: EventInvitePreview
 
-    static func outfitThumbnail(
-        for date: Date,
-        events: [Event],
-        context: NSManagedObjectContext,
-        viewerIsOwner: Bool,
-        viewerIsFriend: Bool
-    ) -> UIImage? {
-        wardrobeThumbnail(
-            for: date,
-            events: events,
-            context: context,
-            viewerIsOwner: viewerIsOwner,
-            viewerIsFriend: viewerIsFriend
-        )
-    }
-
-    /// OOTD with wardrobe first, else a visible non-OOTD event with items/outfits for this day.
-    static func wardrobeEvent(
-        for date: Date,
-        events: [Event],
-        context: NSManagedObjectContext,
-        viewerIsOwner: Bool,
-        viewerIsFriend: Bool
-    ) -> Event? {
-        if let ootd = outfitOfTheDayEvent(
-            for: date,
-            events: events,
-            viewerIsOwner: viewerIsOwner,
-            viewerIsFriend: viewerIsFriend
-        ), EventTripDayWardrobe.hasWardrobeContent(ootd) {
-            return ootd
-        }
-        return nonOotdWardrobeEvent(
-            for: date,
-            events: events,
-            context: context,
-            viewerIsOwner: viewerIsOwner,
-            viewerIsFriend: viewerIsFriend
-        )
-    }
-
-    /// Matches `CalendarView.gridWardrobeThumbnail` with profile visibility rules.
-    static func wardrobeThumbnail(
-        for date: Date,
-        events: [Event],
-        context: NSManagedObjectContext,
-        viewerIsOwner: Bool,
-        viewerIsFriend: Bool
-    ) -> UIImage? {
-        guard let event = wardrobeEvent(
-            for: date,
-            events: events,
-            context: context,
-            viewerIsOwner: viewerIsOwner,
-            viewerIsFriend: viewerIsFriend
-        ) else { return nil }
-        if event.spansMultipleCalendarDays {
-            return event.wardrobeThumbnailImage(for: date, in: context)
-        }
-        if event.isTripLinkedDayOOTD,
-           let parentId = event.tripParentEventId,
-           let parent = events.first(where: { $0.id == parentId }) {
-            return parent.wardrobeThumbnailImage(for: date, in: context) ?? event.calendarThumbnailImage
-        }
-        return event.calendarThumbnailImage
-    }
-
-    private static func nonOotdWardrobeEvent(
-        for date: Date,
-        events: [Event],
-        context: NSManagedObjectContext,
-        viewerIsOwner: Bool,
-        viewerIsFriend: Bool
-    ) -> Event? {
+    private var isAllDay: Bool {
+        guard let start = preview.startDate, let end = preview.endDate else { return false }
         let calendar = Calendar.current
-        let wardrobeEvents = events.filter { event in
-            guard !event.isOutfitOfTheDay else { return false }
-            guard !event.isTripLinkedDayOOTD else { return false }
-            guard event.eventVisibility.isVisibleOnProfileCalendar(
-                viewerIsOwner: viewerIsOwner,
-                viewerIsFriend: viewerIsFriend
-            ) else { return false }
-            guard eventOccupies(date, event: event, calendar: calendar) else { return false }
-            if event.spansMultipleCalendarDays {
-                return event.wardrobeThumbnailImage(for: date, in: context) != nil
-            }
-            return EventTripDayWardrobe.hasWardrobeContent(event)
-        }
-        return wardrobeEvents.min { ($0.createdAt ?? .distantFuture) < ($1.createdAt ?? .distantFuture) }
+        let startComponents = calendar.dateComponents([.hour, .minute], from: start)
+        let endComponents = calendar.dateComponents([.hour, .minute], from: end)
+        return (startComponents.hour == 0 && startComponents.minute == 0)
+            && (endComponents.hour == 0 && endComponents.minute == 0)
     }
 
-    /// Matches `CalendarView.outfitOfTheDayEvent`: standalone OOTD first, else trip-linked day OOTD.
+    private var compactStartLabel: String {
+        if preview.startDate == nil { return " " }
+        if isAllDay { return "ALL" }
+        guard let start = preview.startDate else { return " " }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "ha"
+        return formatter.string(from: start).uppercased()
+    }
+
+    private var eventTitle: String {
+        let name = preview.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "Untitled Event" : name
+    }
+
+    private var hostCaption: String {
+        let display = preview.hostDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !display.isEmpty { return "Invited by \(display)" }
+        let username = preview.hostUsername?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !username.isEmpty { return "Invited by \(username)" }
+        return "Invitation pending"
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(compactStartLabel)
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 52, alignment: .trailing)
+                .padding(.top, 5)
+                .opacity(preview.startDate == nil ? 0 : 1)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(eventTitle)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    PublicUserProfileAvatarView(profile: preview.hostProfile, size: 18)
+                    Text(hostCaption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 5)
+
+            Image(systemName: "envelope")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .padding(.top, 6)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(eventTitle), \(hostCaption)")
+        .accessibilityHint("Opens this event invitation")
+    }
+}
+
+private struct ProfileRemoteUpcomingEventRow: View {
+    let event: RedressTargetEvent
+    var allowsRedress: Bool = false
+    var showsPending: Bool = false
+    var onRedress: (() -> Void)? = nil
+
+    private var showsRedressPlaceholder: Bool {
+        allowsRedress && !event.hasWearingWardrobe && onRedress != nil
+    }
+
+    private var showsLeadingRedressButton: Bool {
+        allowsRedress && event.hasWearingWardrobe && onRedress != nil
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            leadingTimeColumn
+
+            VStack(alignment: .leading, spacing: 5) {
+                titleBlock
+                    .padding(.top, 5)
+
+                if showsRedressPlaceholder {
+                    Button {
+                        onRedress?()
+                    } label: {
+                        Rectangle()
+                            .fill(Color(.secondarySystemBackground))
+                            .aspectRatio(1, contentMode: .fit)
+                            .overlay {
+                                VStack(spacing: 10) {
+                                    Image("Redress.SFSymbol")
+                                        .resizable()
+                                        .renderingMode(.template)
+                                        .scaledToFit()
+                                        .frame(width: 28, height: 28)
+                                        .foregroundStyle(Color.cayenne)
+                                    Text("Tap to Redress for this event")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 24)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Redress for this event")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var leadingTimeColumn: some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            Group {
+                if event.isOotd {
+                    Image(systemName: "hanger")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .accessibilityLabel("Outfit of the Day")
+                } else {
+                    Text(compactStartLabel)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                }
+            }
+            .multilineTextAlignment(.trailing)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.top, 5)
+
+            Spacer(minLength: 8)
+
+            if showsLeadingRedressButton {
+                Button {
+                    onRedress?()
+                } label: {
+                    Image("Redress.SFSymbol")
+                        .resizable()
+                        .renderingMode(.template)
+                        .scaledToFit()
+                        .frame(width: 14, height: 14)
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(Color.cayenne.gradient))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Redress \(event.displayName)")
+                .padding(.bottom, 4)
+            }
+        }
+        .frame(width: 52, alignment: .trailing)
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(event.displayName)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                if showsPending {
+                    Text("Pending")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.cayenne)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.cayenne.opacity(0.12))
+                        .clipShape(Capsule())
+                        .accessibilityLabel("Pending Redress")
+                }
+            }
+
+            if let visibility = event.visibility?.capitalized {
+                Text(visibility)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var compactStartLabel: String {
+        guard let start = event.startDate else { return " " }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "ha"
+        if let tzName = event.recipientTimezone, let tz = TimeZone(identifier: tzName) {
+            formatter.timeZone = tz
+        }
+        return formatter.string(from: start).uppercased()
+    }
+}
+
+// MARK: - Profile OOTD strip (own / other-user calendar tab)
+
+private enum ProfileCalendarResolver {
+    /// Standalone OOTD for the day only (no trip-linked day OOTDs, no regular events).
     static func outfitOfTheDayEvent(
         for date: Date,
         events: [Event],
@@ -2271,62 +3125,48 @@ private enum ProfileCalendarResolver {
         let calendar = Calendar.current
         let ootds = events.filter {
             $0.isOutfitOfTheDay
+                && !$0.isTripLinkedDayOOTD
                 && eventOccupies(date, event: $0, calendar: calendar)
                 && $0.eventVisibility.isVisibleOnProfileCalendar(
                     viewerIsOwner: viewerIsOwner,
                     viewerIsFriend: viewerIsFriend
                 )
         }
-        let standalone = ootds.filter { !$0.isTripLinkedDayOOTD }
-        let preferred = standalone.isEmpty ? ootds : standalone
-        return preferred.min { ($0.createdAt ?? .distantFuture) < ($1.createdAt ?? .distantFuture) }
+        return ootds.min { ($0.createdAt ?? .distantFuture) < ($1.createdAt ?? .distantFuture) }
     }
 
-    /// Up to two titled event rows per day (non-OOTD), matching calendar grid event bars.
-    static func eventBars(
+    /// OOTD with wardrobe content for the day square (nil when empty / missing).
+    static func wardrobeEvent(
         for date: Date,
         events: [Event],
         viewerIsOwner: Bool,
         viewerIsFriend: Bool
-    ) -> ProfileCalendarDayEventBars {
-        let calendar = Calendar.current
-        let qualifying = events.filter { event in
-            guard !event.isOutfitOfTheDay else { return false }
-            guard !event.isTripLinkedDayOOTD else { return false }
-            let title = (event.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty else { return false }
-            guard event.eventVisibility.isVisibleOnProfileCalendar(
-                viewerIsOwner: viewerIsOwner,
-                viewerIsFriend: viewerIsFriend
-            ) else { return false }
-            return eventOccupies(date, event: event, calendar: calendar)
+    ) -> Event? {
+        guard let ootd = outfitOfTheDayEvent(
+            for: date,
+            events: events,
+            viewerIsOwner: viewerIsOwner,
+            viewerIsFriend: viewerIsFriend
+        ), EventTripDayWardrobe.hasWardrobeContent(ootd) else {
+            return nil
         }
-        .sorted { eventLayoutSort($0, $1, calendar: calendar) }
-
-        let visible = qualifying.prefix(maxEventBarsPerDay).map {
-            ($0.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let overflow = max(0, qualifying.count - maxEventBarsPerDay)
-        return ProfileCalendarDayEventBars(titles: visible, overflowCount: overflow)
+        return ootd
     }
 
-    private static func eventLayoutSort(_ lhs: Event, _ rhs: Event, calendar: Calendar) -> Bool {
-        let leftStart = calendar.startOfDay(for: lhs.startDate ?? .distantFuture)
-        let rightStart = calendar.startOfDay(for: rhs.startDate ?? .distantFuture)
-        if leftStart != rightStart { return leftStart < rightStart }
-        let leftSpan = occupiedDayCount(lhs, calendar: calendar)
-        let rightSpan = occupiedDayCount(rhs, calendar: calendar)
-        if leftSpan != rightSpan { return leftSpan > rightSpan }
-        return (lhs.name ?? "") < (rhs.name ?? "")
-    }
-
-    private static func occupiedDayCount(_ event: Event, calendar: Calendar) -> Int {
-        guard let start = event.startDate else { return 0 }
-        let end = event.endDate ?? start
-        let startDay = calendar.startOfDay(for: start)
-        let endDay = calendar.startOfDay(for: end)
-        let days = calendar.dateComponents([.day], from: startDay, to: endDay).day ?? 0
-        return max(1, days + 1)
+    /// Fitting mosaic thumbnails for the OOTD cell (1 / 2 / 2×2 / √N).
+    static func ootdThumbnails(
+        for date: Date,
+        events: [Event],
+        viewerIsOwner: Bool,
+        viewerIsFriend: Bool
+    ) -> [EventSelectedThumbnail] {
+        guard let ootd = wardrobeEvent(
+            for: date,
+            events: events,
+            viewerIsOwner: viewerIsOwner,
+            viewerIsFriend: viewerIsFriend
+        ) else { return [] }
+        return EventTripDayWardrobe.thumbnails(for: ootd)
     }
 
     private static func eventOccupies(_ date: Date, event: Event, calendar: Calendar) -> Bool {
@@ -2358,17 +3198,20 @@ private struct ProfileCalendarStripView: View {
     @EnvironmentObject private var authSession: AuthSession
 
     var onQuickAddOotd: (Date) -> Void
+    var onViewOotd: (Event) -> Void
+    var onReplaceOotd: ((Event) -> Void)? = nil
     var viewerIsOwner: Bool
     var viewerIsFriend: Bool
+    /// Whose events to show. Defaults to the signed-in user when `nil`.
+    var calendarOwnerUserId: String? = nil
+    /// Other-user empty day cells: Redress when the viewer can Redress this profile.
+    var allowsRedress: Bool = false
+    var onRedressOotdDay: ((Date, Event?) -> Void)? = nil
 
     @State private var events: [Event] = []
     @State private var visibleStartIndex = Self.defaultVisibleStartIndex
     @State private var showCalendarToast = false
     @State private var calendarToastMessage = ""
-    @State private var isOotdFullScreenPresented = false
-    @State private var ootdFullScreenCollage: UIImage?
-    @State private var ootdFullScreenWorn: UIImage?
-    @State private var ootdFullScreenPageIndex = 0
 
     private static let totalDayCount = 7
     private static let visibleDayCount = 3
@@ -2378,6 +3221,10 @@ private struct ProfileCalendarStripView: View {
     private static let defaultVisibleStartIndex = 2
 
     private let calendar = Calendar.current
+
+    private var resolvedCalendarOwnerUserId: String? {
+        calendarOwnerUserId ?? authSession.userId?.uuidString
+    }
 
     private var calendarDays: [Date] {
         let today = calendar.startOfDay(for: Date())
@@ -2403,7 +3250,7 @@ private struct ProfileCalendarStripView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                Text("CALENDAR")
+                Text("OOTD")
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.gray)
 
@@ -2434,37 +3281,44 @@ private struct ProfileCalendarStripView: View {
                     let wardrobeEvent = ProfileCalendarResolver.wardrobeEvent(
                         for: date,
                         events: events,
-                        context: viewContext,
-                        viewerIsOwner: viewerIsOwner,
-                        viewerIsFriend: viewerIsFriend
-                    )
-                    let dayEventBars = ProfileCalendarResolver.eventBars(
-                        for: date,
-                        events: events,
                         viewerIsOwner: viewerIsOwner,
                         viewerIsFriend: viewerIsFriend
                     )
                     ProfileCalendarDayCell(
                         date: date,
-                        thumbnail: ProfileCalendarResolver.wardrobeThumbnail(
+                        thumbnails: ProfileCalendarResolver.ootdThumbnails(
                             for: date,
                             events: events,
-                            context: viewContext,
                             viewerIsOwner: viewerIsOwner,
                             viewerIsFriend: viewerIsFriend
                         ),
                         wardrobeEvent: wardrobeEvent,
                         ootdEvent: ootdEvent,
-                        eventBarTitles: dayEventBars.titles,
-                        overflowEventCount: dayEventBars.overflowCount,
                         showsPrivacyMenu: appCapabilities.enablesCloudSync && viewerIsOwner,
+                        allowsQuickAdd: viewerIsOwner,
+                        allowsRedress: allowsRedress,
                         onQuickAdd: { onQuickAddOotd(date) },
                         onPrivacyChange: { visibility in
                             setOotdPrivacy(visibility, for: date, existingEvent: ootdEvent)
                         },
                         onViewOutfit: {
                             guard let wardrobeEvent else { return }
-                            presentOotdFullScreen(for: wardrobeEvent)
+                            onViewOotd(wardrobeEvent)
+                        },
+                        onReplaceOotd: viewerIsOwner
+                            ? {
+                                let event = ootdEvent ?? wardrobeEvent
+                                guard let event, event.isOutfitOfTheDay else { return }
+                                onReplaceOotd?(event)
+                            }
+                            : nil,
+                        onRemoveOotd: viewerIsOwner
+                            ? {
+                                removeOotd(ootdEvent: ootdEvent, wardrobeEvent: wardrobeEvent)
+                            }
+                            : nil,
+                        onRedress: {
+                            onRedressOotdDay?(date, ootdEvent)
                         }
                     )
                     .frame(maxWidth: .infinity)
@@ -2489,25 +3343,10 @@ private struct ProfileCalendarStripView: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Calendar outfits")
-        .task(id: authSession.userId) {
+        .accessibilityLabel("Outfit of the day")
+        .task(id: resolvedCalendarOwnerUserId) {
             fetchEvents()
         }
-        .fullScreenCover(isPresented: $isOotdFullScreenPresented) {
-            OutfitFullScreenView(
-                collageImage: ootdFullScreenCollage,
-                wornImage: ootdFullScreenWorn,
-                selectedPageIndex: $ootdFullScreenPageIndex,
-                isPresented: $isOotdFullScreenPresented
-            )
-        }
-    }
-
-    private func presentOotdFullScreen(for event: Event) {
-        ootdFullScreenCollage = event.ootdFullScreenCollageImage
-        ootdFullScreenWorn = event.ootdFullScreenWornImage
-        ootdFullScreenPageIndex = 0
-        isOotdFullScreenPresented = true
     }
 
     private func stripChevron(
@@ -2531,7 +3370,7 @@ private struct ProfileCalendarStripView: View {
         let request = NSFetchRequest<Event>(entityName: "Event")
         request.sortDescriptors = [NSSortDescriptor(keyPath: \Event.createdAt, ascending: false)]
         let notDeleted = NSPredicate(format: "isSoftDeleted != YES OR isSoftDeleted == nil")
-        if let uid = authSession.userId?.uuidString {
+        if let uid = resolvedCalendarOwnerUserId {
             request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
                 NSPredicate(format: "userId == %@", uid),
                 notDeleted,
@@ -2569,6 +3408,19 @@ private struct ProfileCalendarStripView: View {
         }
     }
 
+    private func removeOotd(ootdEvent: Event?, wardrobeEvent: Event?) {
+        let event = ootdEvent ?? wardrobeEvent
+        guard let event, event.isOutfitOfTheDay else { return }
+        softDelete(event)
+        do {
+            try viewContext.save()
+            SyncService.shared.syncEventIfNeeded(event)
+            fetchEvents()
+        } catch {
+            print("⚠️ Failed to remove OOTD: \(error.localizedDescription)")
+        }
+    }
+
     private func showCalendarPrivacyToast(_ visibility: WardrobeVisibility) {
         calendarToastMessage = "Privacy set to \(visibility.menuLabel)"
         withAnimation(.easeInOut(duration: 0.18)) {
@@ -2584,15 +3436,19 @@ private struct ProfileCalendarStripView: View {
 
 private struct ProfileCalendarDayCell: View {
     let date: Date
-    let thumbnail: UIImage?
+    let thumbnails: [EventSelectedThumbnail]
     let wardrobeEvent: Event?
     let ootdEvent: Event?
-    var eventBarTitles: [String] = []
-    var overflowEventCount: Int = 0
     var showsPrivacyMenu: Bool = true
+    var allowsQuickAdd: Bool = true
+    /// Other-user empty cells (today → future): menu with Redress.
+    var allowsRedress: Bool = false
     var onQuickAdd: () -> Void
     var onPrivacyChange: (WardrobeVisibility) -> Void
     var onViewOutfit: () -> Void
+    var onReplaceOotd: (() -> Void)? = nil
+    var onRemoveOotd: (() -> Void)? = nil
+    var onRedress: (() -> Void)? = nil
 
     private let calendar = Calendar.current
 
@@ -2606,8 +3462,19 @@ private struct ProfileCalendarDayCell: View {
         calendar.isDateInToday(date)
     }
 
+    /// Past days are not redressable; today and future are.
+    private var isRedressableDay: Bool {
+        let today = calendar.startOfDay(for: Date())
+        let day = calendar.startOfDay(for: date)
+        return day >= today
+    }
+
+    private var showsEmptyRedressMenu: Bool {
+        allowsRedress && isRedressableDay && onRedress != nil
+    }
+
     private var hasWardrobeContent: Bool {
-        thumbnail != nil
+        !thumbnails.isEmpty
     }
 
     private var isOotdWardrobe: Bool {
@@ -2624,42 +3491,18 @@ private struct ProfileCalendarDayCell: View {
     var body: some View {
         VStack(spacing: 6) {
             dateLabelRow
-            if !eventBarTitles.isEmpty || overflowEventCount > 0 {
-                eventBarsSection
-            }
             outfitSquare
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(
             hasWardrobeContent
-                ? "\(accessibilityDateText), \(isOotdWardrobe ? "outfit of the day" : "event outfit")"
-                : "\(accessibilityDateText), add outfit"
+                ? "\(accessibilityDateText), outfit of the day"
+                : allowsQuickAdd
+                    ? "\(accessibilityDateText), add outfit"
+                    : showsEmptyRedressMenu
+                        ? "\(accessibilityDateText), no outfit, Redress"
+                        : "\(accessibilityDateText), no outfit"
         )
-    }
-
-    @ViewBuilder
-    private var eventBarsSection: some View {
-        VStack(alignment: .leading, spacing: ProfileCalendarResolver.eventBarSpacing) {
-            ForEach(Array(eventBarTitles.enumerated()), id: \.offset) { _, title in
-                Text(title)
-                    .font(.system(size: 8, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 4)
-                    .frame(maxWidth: .infinity, minHeight: ProfileCalendarResolver.eventBarHeight, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(.blue)
-                    )
-            }
-            if overflowEventCount > 0 {
-                Text("+\(overflowEventCount) more")
-                    .font(.system(size: 8))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: ProfileCalendarResolver.eventBarHeight, alignment: .leading)
-            }
-        }
     }
 
     @ViewBuilder
@@ -2671,12 +3514,12 @@ private struct ProfileCalendarDayCell: View {
                 }
                 if isOotdWardrobe {
                     Button {
-                        // Replace OOTD — wire later
+                        onReplaceOotd?()
                     } label: {
                         Label("Replace OOTD", systemImage: "arrow.triangle.2.circlepath")
                     }
                     Button(role: .destructive) {
-                        // Remove OOTD — wire later
+                        onRemoveOotd?()
                     } label: {
                         Label("Remove OOTD", systemImage: "trash")
                     }
@@ -2686,8 +3529,12 @@ private struct ProfileCalendarDayCell: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(accessibilityDateText), outfit actions")
-        } else {
-            Button(action: onQuickAdd) {
+        } else if allowsQuickAdd {
+            Menu {
+                Button(action: onQuickAdd) {
+                    Label("Add OOTD", systemImage: "hanger")
+                }
+            } label: {
                 Color(.systemBackground)
                     .aspectRatio(1, contentMode: .fit)
                     .overlay {
@@ -2699,25 +3546,57 @@ private struct ProfileCalendarDayCell: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(accessibilityDateText), add outfit")
+        } else if showsEmptyRedressMenu {
+            Menu {
+                Button {
+                    onRedress?()
+                } label: {
+                    Label {
+                        Text("Redress")
+                    } icon: {
+                        Image("Redress.SFSymbol")
+                    }
+                }
+            } label: {
+                emptyOtherUserSquare
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(accessibilityDateText), no outfit, Redress")
+        } else {
+            emptyOtherUserSquare
+                .accessibilityLabel("\(accessibilityDateText), no outfit")
         }
     }
 
-    @ViewBuilder
-    private var outfitThumbnailSquare: some View {
-        if let thumbnail {
-            Color(.systemBackground)
-                .aspectRatio(1, contentMode: .fit)
-                .overlay {
-                    Image(uiImage: thumbnail)
-                        .resizable()
-                        .scaledToFill()
+    private var emptyOtherUserSquare: some View {
+        // Other-user empty day: white square + icon/message (not gray fill).
+        Color(.systemBackground)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                VStack(spacing: 6) {
+                    Image(systemName: "hanger")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                    Text("No outfit")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 4)
                 }
-                .clipped()
-        } else {
-            Color(.systemBackground)
-                .aspectRatio(1, contentMode: .fit)
-                .clipped()
-        }
+            }
+            .clipped()
+    }
+
+    private var outfitThumbnailSquare: some View {
+        Color(.systemBackground)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                EventSelectedItemsDisplayArea(
+                    thumbnails: thumbnails,
+                    fillsEdgeToEdge: true
+                )
+            }
+            .clipped()
     }
 
     @ViewBuilder

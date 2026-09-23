@@ -117,6 +117,9 @@ struct OutfitAddView: View {
     // Selected wardrobe for outfit context (drafts / initial selection)
     @State private var selectedWardrobe: Wardrobe?
 
+    /// Shared non-Redress canvas editor (create/edit). Redress keeps local canvas state below.
+    @StateObject private var canvasEditor = OutfitInlineCanvasController()
+
     @State private var isItemsSheetPresented = false
     @State private var itemsSheetSessionID = UUID()
     @State private var itemsSheetItemTypeSegment: OutfitItemTypeSegment = .closet
@@ -124,7 +127,6 @@ struct OutfitAddView: View {
     @State private var showViewAllOutfitItemsSheet = false
     @State private var viewAllOutfitItemsInitialSegment: PairItemSelectionView.PairSourceSegment = .closet
     @State private var viewAllOutfitItemsSheetDetent: PresentationDetent = .medium
-    @State private var outfitItems: [OutfitItem] = []
     @State private var redressCanvasItems: [RedressCanvasItem] = []
     @State private var collageSize: CGFloat = 0
     @State private var draggedItem: OutfitItem?
@@ -132,6 +134,7 @@ struct OutfitAddView: View {
     @State private var showingDraftSaveAlert = false
     @State private var showingSaveDraftConfirmation = false
     @State private var showingDiscardChangesConfirmation = false
+    /// Selection id for Redress canvas only; standard mode uses `canvasEditor.selectedItemID`.
     @State private var selectedItemID: UUID?
     /// Lock list scroll only after scrolling canvas into view on select.
     @State private var canvasScrollLocked = false
@@ -144,12 +147,11 @@ struct OutfitAddView: View {
     // Manual override positions — when user drags, their position takes priority
     @State private var manualOverrides: [UUID: CGPoint] = [:]
 
-    // Undo/Redo state
-    @State private var undoStack: [CanvasState] = []
-    @State private var redoStack: [CanvasState] = []
+    // Redress undo/redo (standard undo lives on `canvasEditor`)
     @State private var redressUndoStack: [RedressCanvasState] = []
     @State private var redressRedoStack: [RedressCanvasState] = []
     @State private var transformInProgress = false
+    @State private var isFavoriteDraft = false
     @State private var canvasPinchBaseScale: CGFloat = 1.0
     @State private var canvasRotateBaseRotation: Double = 0.0
 
@@ -170,6 +172,11 @@ struct OutfitAddView: View {
     @State private var existingDuplicateOutfitURI: String?
     @State private var showWardrobeMembershipAlert = false
     @State private var pendingMembershipAddCount = 0
+    @State private var redressEventBinding: RedressEventBinding = .none
+    @State private var showsRedressEventsSection = false
+    @State private var isRedressEventsSheetPresented = false
+    @State private var isEventsSectionExpanded = false
+    @State private var didLoadRedressEventsAvailability = false
 
     init(
         outfitToEdit: Outfit? = nil,
@@ -238,6 +245,7 @@ struct OutfitAddView: View {
         editingProposedName: String? = nil,
         editingProposedNotes: String? = nil,
         editingItemThumbnails: [VisibleOutfitItemThumb] = [],
+        preselectedEventBinding: RedressEventBinding? = nil,
         sessionID: UUID = UUID(),
         onRedressSent: (() -> Void)? = nil,
         navigationPath: Binding<NavigationPath>? = nil
@@ -263,6 +271,13 @@ struct OutfitAddView: View {
         _itemsSheetItemTypeSegment = State(
             initialValue: self.preselectedRedressWardrobeType == "wishlist" ? .wishlist : .closet
         )
+        _isAttributesSectionExpanded = State(initialValue: false)
+        _isEventsSectionExpanded = State(initialValue: false)
+        _isItemsSectionExpanded = State(initialValue: false)
+        if let preselectedEventBinding, preselectedEventBinding.isAttached {
+            _redressEventBinding = State(initialValue: preselectedEventBinding)
+            _showsRedressEventsSection = State(initialValue: true)
+        }
     }
 
     private var squareSize: CGFloat {
@@ -270,14 +285,40 @@ struct OutfitAddView: View {
     }
 
     private func openItemsSheet() {
-        itemsSheetSessionID = UUID()
         if isRedressMode {
+            itemsSheetSessionID = UUID()
             itemsSheetItemTypeSegment = preselectedRedressWardrobeType == "wishlist" ? .wishlist : .closet
+            itemsSheetDetent = .medium
+            isItemsSheetPresented = true
         } else {
-            itemsSheetItemTypeSegment = wardrobeType == "wishlist" ? .wishlist : .closet
+            canvasEditor.openItemsSheet(wardrobeType: wardrobeType)
         }
-        itemsSheetDetent = .medium
-        isItemsSheetPresented = true
+    }
+
+    private var itemsSheetPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { isRedressMode ? isItemsSheetPresented : canvasEditor.isItemsSheetPresented },
+            set: { newValue in
+                if isRedressMode {
+                    isItemsSheetPresented = newValue
+                } else {
+                    canvasEditor.isItemsSheetPresented = newValue
+                }
+            }
+        )
+    }
+
+    private var itemsSheetDetentBinding: Binding<PresentationDetent> {
+        Binding(
+            get: { isRedressMode ? itemsSheetDetent : canvasEditor.itemsSheetDetent },
+            set: { newValue in
+                if isRedressMode {
+                    itemsSheetDetent = newValue
+                } else {
+                    canvasEditor.itemsSheetDetent = newValue
+                }
+            }
+        )
     }
 
     private var outfitCanvasItemSelection: some View {
@@ -293,22 +334,36 @@ struct OutfitAddView: View {
                     canvasItemCount: redressCanvasItems.count,
                     onAddItem: addRedressItemToCanvas
                 )
+                .id(itemsSheetSessionID)
             } else {
                 OutfitItemSelectionView(
                     wardrobeType: wardrobeType,
                     lockWardrobeSource: lockWardrobeSource,
                     initialWardrobe: selectedWardrobe,
-                    itemTypeSegment: $itemsSheetItemTypeSegment,
+                    itemTypeSegment: $canvasEditor.itemsSheetItemTypeSegment,
                     isOnCanvas: { item in
-                        outfitItems.contains(where: { $0.item.objectID == item.objectID })
+                        canvasEditor.outfitItems.contains(where: { $0.item.objectID == item.objectID })
                     },
-                    canvasItemCount: outfitItems.count,
-                    onAddItem: addItemToOutfit,
-                    onRemoveFromCanvas: removeItemFromCanvas
+                    canvasItemCount: canvasEditor.outfitItems.count,
+                    canvasItems: canvasItemsOrdered,
+                    onAddItem: { item in
+                        canvasEditor.addItem(item) {
+                            if !isItemsSectionExpanded {
+                                withAnimation { isItemsSectionExpanded = true }
+                            }
+                        }
+                    },
+                    onRemoveFromCanvas: { item in
+                        canvasEditor.removeItemFromCanvas(item)
+                    },
+                    onSelectCanvasItem: { item in
+                        selectItemOnCanvas(item)
+                    },
+                    initialSheetTab: canvasItemsOrdered.isEmpty ? .wardrobe : .added
                 )
+                .id(canvasEditor.itemsSheetSessionID)
             }
         }
-        .id(itemsSheetSessionID)
     }
 
     var body: some View {
@@ -325,7 +380,7 @@ struct OutfitAddView: View {
                             await refineEditingSuggestionTransforms()
                         } else if !didApplyPreselectedItem, let item = preselectedRedressItem {
                             ensureAttributeOutfitDraft()
-                            isItemsSectionExpanded = false
+                            isItemsSectionExpanded = true
                             didApplyPreselectedItem = true
                             itemsSheetItemTypeSegment = preselectedRedressWardrobeType == "wishlist" ? .wishlist : .closet
                             addPreselectedRedressItemToCanvas(item)
@@ -333,6 +388,7 @@ struct OutfitAddView: View {
                             ensureAttributeOutfitDraft()
                             isItemsSectionExpanded = false
                         }
+                        await loadRedressEventsAvailabilityIfNeeded()
                     }
                     return
                 }
@@ -349,8 +405,10 @@ struct OutfitAddView: View {
                         selectedWardrobe = WardrobeBootstrap.primaryWardrobe(in: wardrobes)
                     }
                 }
-                
-                if !didApplyPreselectedItem, let uriString = preselectedItemURI {
+
+                loadOutfitIfEditing()
+
+                if outfitToEdit == nil, !didApplyPreselectedItem, let uriString = preselectedItemURI {
                     didApplyPreselectedItem = true
                     print("👗 [OutfitAddView] Attempting to resolve preselected item. uri=\(uriString)")
                     if let url = URL(string: uriString),
@@ -358,8 +416,12 @@ struct OutfitAddView: View {
                         do {
                             if let resolvedItem = try viewContext.existingObject(with: objectID) as? Item {
                                 print("👗 [OutfitAddView] Resolved preselected item. objectID=\(objectID) itemID=\(resolvedItem.id?.uuidString ?? "nil")")
-                                addItemToOutfit(resolvedItem)
-                                print("👗 [OutfitAddView] Added preselected item to canvas. outfitItemsCount=\(outfitItems.count)")
+                                canvasEditor.addItem(resolvedItem) {
+                                    if !isItemsSectionExpanded {
+                                        withAnimation { isItemsSectionExpanded = true }
+                                    }
+                                }
+                                print("👗 [OutfitAddView] Added preselected item to canvas. outfitItemsCount=\(canvasEditor.outfitItems.count)")
                             } else {
                                 print("❌ [OutfitAddView] Resolved object was not an Item. objectID=\(objectID)")
                             }
@@ -370,20 +432,15 @@ struct OutfitAddView: View {
                         print("❌ [OutfitAddView] Invalid preselected item URI or could not create objectID. uri=\(uriString)")
                     }
                 }
-                
-                loadOutfitIfEditing()
+
                 ensureAttributeOutfitDraft()
-                if outfitItems.isEmpty {
-                    isItemsSectionExpanded = false
-                } else {
-                    isItemsSectionExpanded = true
-                }
-                print("👗 [OutfitAddView] Finished onAppear work. outfitItemsCount=\(outfitItems.count)")
+                isItemsSectionExpanded = !canvasEditor.outfitItems.isEmpty
+                print("👗 [OutfitAddView] Finished onAppear work. outfitItemsCount=\(canvasEditor.outfitItems.count)")
             }
-            .onChange(of: outfitItems.count) { oldCount, newCount in
+            .onChange(of: canvasEditor.outfitItems.count) { oldCount, newCount in
                 guard !isRedressMode else { return }
                 if newCount == 0 {
-                    isItemsSectionExpanded = false
+                    isItemsSectionExpanded = true
                 } else if oldCount == 0 && newCount > 0 {
                     isItemsSectionExpanded = true
                 }
@@ -391,7 +448,7 @@ struct OutfitAddView: View {
             .onChange(of: redressCanvasItems.count) { oldCount, newCount in
                 guard isRedressMode else { return }
                 if newCount == 0 {
-                    isItemsSectionExpanded = false
+                    isItemsSectionExpanded = true
                 } else if oldCount == 0 && newCount > 0 {
                     isItemsSectionExpanded = true
                 }
@@ -437,11 +494,11 @@ struct OutfitAddView: View {
                     }
                 }
             }
-            .sheet(isPresented: $isItemsSheetPresented) {
+            .sheet(isPresented: itemsSheetPresentedBinding) {
                 NavigationStack {
                     outfitCanvasItemSelection
                 }
-                .presentationDetents([.medium, .large], selection: $itemsSheetDetent)
+                .presentationDetents([.medium, .large], selection: itemsSheetDetentBinding)
                 .presentationDragIndicator(.visible)
                 .presentationContentInteraction(.scrolls)
             }
@@ -454,17 +511,25 @@ struct OutfitAddView: View {
                     lockWardrobeSource: lockWardrobeSource,
                     initialWardrobe: selectedWardrobe,
                     isOnCanvas: { item in
-                        outfitItems.contains(where: { $0.item.objectID == item.objectID })
+                        canvasEditor.outfitItems.contains(where: { $0.item.objectID == item.objectID })
                     },
                     onSelect: { item in
                         selectItemOnCanvas(item)
                         showViewAllOutfitItemsSheet = false
                     },
                     onRemove: { item in
-                        removeItemFromCanvas(item)
+                        canvasEditor.removeItemFromCanvas(item)
                     },
-                    onAddItem: addItemToOutfit,
-                    onRemoveFromCanvas: removeItemFromCanvas
+                    onAddItem: { item in
+                        canvasEditor.addItem(item) {
+                            if !isItemsSectionExpanded {
+                                withAnimation { isItemsSectionExpanded = true }
+                            }
+                        }
+                    },
+                    onRemoveFromCanvas: { item in
+                        canvasEditor.removeItemFromCanvas(item)
+                    }
                 )
                 .id(viewAllOutfitItemsInitialSegment)
                 .presentationDetents([.medium, .large], selection: $viewAllOutfitItemsSheetDetent)
@@ -505,7 +570,7 @@ struct OutfitAddView: View {
                 .listSectionSpacing(0)
 
                 Section {
-                    if isItemsSectionExpanded {
+                    if isItemsSectionExpanded && !itemsSectionIsEmpty {
                         if isRedressMode {
                             redressFeaturedItemsSectionContent
                                 .transition(.opacity.combined(with: .slide))
@@ -543,7 +608,10 @@ struct OutfitAddView: View {
                                 .transition(.opacity.combined(with: .slide))
                                 .listRowInsets(EdgeInsets(top: 5, leading: 20, bottom: 5, trailing: 20))
                         }
-                        attributesSectionBottomPad
+                        // Bottom pad stays on ATTRIBUTES when EVENTS is hidden (or non-Redress).
+                        if !(isRedressMode && showsRedressEventsSection) {
+                            attributesSectionBottomPad
+                        }
                     } header: {
                         HStack {
                             Text("ATTRIBUTES")
@@ -561,12 +629,59 @@ struct OutfitAddView: View {
                         }
                     }
                 }
+
+                if isRedressMode, showsRedressEventsSection {
+                    Section {
+                        if isEventsSectionExpanded {
+                            Button {
+                                isRedressEventsSheetPresented = true
+                            } label: {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("Name")
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    Text(redressEventBinding.selectRowLabel)
+                                        .foregroundColor(.gray)
+                                        .multilineTextAlignment(.trailing)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 20, bottom: 5, trailing: 20))
+                        }
+                        attributesSectionBottomPad
+                    } header: {
+                        HStack {
+                            Text("EVENTS")
+                                .fontWeight(.semibold)
+                            Spacer()
+                            Image(systemName: isEventsSectionExpanded ? "minus" : "plus")
+                                .foregroundColor(.gray)
+                                .font(.caption)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation {
+                                isEventsSectionExpanded.toggle()
+                            }
+                        }
+                    }
+                    .listSectionSpacing(0)
+                }
             }
             .listStyle(.plain)
             .scrollDisabled(canvasScrollLocked)
             .scrollContentBackground(.hidden)
             .background(Color(.systemBackground))
             .onChange(of: selectedItemID) { _, newValue in
+                guard isRedressMode else { return }
+                handleCanvasSelectionScroll(newValue, proxy: proxy)
+            }
+            .onChange(of: canvasEditor.selectedItemID) { _, newValue in
+                guard !isRedressMode else { return }
                 handleCanvasSelectionScroll(newValue, proxy: proxy)
             }
         }
@@ -583,7 +698,10 @@ struct OutfitAddView: View {
                 proxy.scrollTo(Self.canvasScrollID, anchor: .top)
             }
             DispatchQueue.main.async {
-                if selectedItemID != nil {
+                let stillSelected = isRedressMode
+                    ? selectedItemID != nil
+                    : canvasEditor.selectedItemID != nil
+                if stillSelected {
                     canvasScrollLocked = true
                 }
             }
@@ -604,7 +722,7 @@ struct OutfitAddView: View {
 
     private var outfitAddWithNavigationChrome: some View {
         outfitAddMainColumn
-            .navigationTitle(isRedressMode ? "" : "Outfit")
+            .navigationTitle(isRedressMode ? "" : "Add Outfit")
             .navigationBarTitleDisplayMode(.inline)
             .navigationBarBackButtonHidden(true)
             .toolbarBackground(Color(.systemBackground), for: .navigationBar)
@@ -658,7 +776,7 @@ struct OutfitAddView: View {
             Button("Save") {
                 saveOutfit()
             }
-            .disabled(outfitItems.isEmpty)
+            .disabled(canvasEditor.outfitItems.isEmpty)
         }
     }
 
@@ -756,6 +874,18 @@ struct OutfitAddView: View {
                     .environmentObject(supabaseService)
                 }
             }
+            .sheet(isPresented: $isRedressEventsSheetPresented) {
+                if let recipient = redressRecipient {
+                    RedressEventsPickerSheet(
+                        recipientId: recipient.userId,
+                        selectedBinding: redressEventBinding.isAttached ? redressEventBinding : nil
+                    ) { binding in
+                        // Changing event mid-compose must not clear canvas selection.
+                        redressEventBinding = binding ?? .none
+                    }
+                    .environmentObject(supabaseService)
+                }
+            }
     }
 
     private var outfitAddWithDraftAndDiscardAlerts: some View {
@@ -833,15 +963,9 @@ struct OutfitAddView: View {
 
     // MARK: - Toolbar Items
     private var leadingToolbarBackButton: some View {
-        Button {
+        OutfitEditCancelToolbarButton(title: outfitToEdit != nil ? "Cancel" : "Back") {
             handleLeadingToolbarBack()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "chevron.left")
-                Text(outfitToEdit != nil ? "Cancel" : "Back")
-            }
         }
-        .accessibilityLabel(outfitToEdit != nil ? "Cancel" : "Back")
     }
 
     private func handleLeadingToolbarBack() {
@@ -852,9 +976,9 @@ struct OutfitAddView: View {
                 discardAttributeOutfitDraftIfNeeded()
                 dismiss()
             }
-        } else if outfitToEdit != nil && !undoStack.isEmpty {
+        } else if outfitToEdit != nil && canvasEditor.hasUnsavedCanvasEdits {
             showingDiscardChangesConfirmation = true
-        } else if !outfitItems.isEmpty && outfitToEdit == nil {
+        } else if !canvasEditor.outfitItems.isEmpty && outfitToEdit == nil {
             showingSaveDraftConfirmation = true
         } else {
             discardAttributeOutfitDraftIfNeeded()
@@ -863,11 +987,6 @@ struct OutfitAddView: View {
     }
 
     // MARK: - Outfit Collage Area
-
-    private var selectedOutfitItemIndex: Int? {
-        guard !isRedressMode, let selectedItemID else { return nil }
-        return outfitItems.firstIndex(where: { $0.id == selectedItemID })
-    }
 
     private var selectedRedressItemIndex: Int? {
         guard isRedressMode, let selectedItemID else { return nil }
@@ -878,62 +997,32 @@ struct OutfitAddView: View {
         SimultaneousGesture(
             MagnificationGesture()
                 .onChanged { value in
-                    if isRedressMode {
-                        guard let index = selectedRedressItemIndex else { return }
-                        if !transformInProgress {
-                            canvasPinchBaseScale = redressCanvasItems[index].scale
-                            canvasRotateBaseRotation = redressCanvasItems[index].rotation
-                            onTransformStart()
-                        }
-                        applyRedressScale(max(0.3, min(4.0, canvasPinchBaseScale * value)), at: index)
-                    } else {
-                        guard let index = selectedOutfitItemIndex else { return }
-                        if !transformInProgress {
-                            canvasPinchBaseScale = outfitItems[index].scale
-                            canvasRotateBaseRotation = outfitItems[index].rotation
-                            onTransformStart()
-                        }
-                        applyScale(max(0.3, min(4.0, canvasPinchBaseScale * value)), at: index)
+                    guard let index = selectedRedressItemIndex else { return }
+                    if !transformInProgress {
+                        canvasPinchBaseScale = redressCanvasItems[index].scale
+                        canvasRotateBaseRotation = redressCanvasItems[index].rotation
+                        onTransformStart()
                     }
+                    applyRedressScale(max(0.3, min(4.0, canvasPinchBaseScale * value)), at: index)
                 }
                 .onEnded { value in
-                    if isRedressMode {
-                        guard let index = selectedRedressItemIndex else { return }
-                        applyRedressScale(max(0.3, min(4.0, canvasPinchBaseScale * value)), at: index)
-                    } else {
-                        guard let index = selectedOutfitItemIndex else { return }
-                        applyScale(max(0.3, min(4.0, canvasPinchBaseScale * value)), at: index)
-                    }
+                    guard let index = selectedRedressItemIndex else { return }
+                    applyRedressScale(max(0.3, min(4.0, canvasPinchBaseScale * value)), at: index)
                     onTransformEnd()
                 },
             RotationGesture()
                 .onChanged { value in
-                    if isRedressMode {
-                        guard let index = selectedRedressItemIndex else { return }
-                        if !transformInProgress {
-                            canvasPinchBaseScale = redressCanvasItems[index].scale
-                            canvasRotateBaseRotation = redressCanvasItems[index].rotation
-                            onTransformStart()
-                        }
-                        applyRedressRotation(canvasRotateBaseRotation + value.degrees, at: index)
-                    } else {
-                        guard let index = selectedOutfitItemIndex else { return }
-                        if !transformInProgress {
-                            canvasPinchBaseScale = outfitItems[index].scale
-                            canvasRotateBaseRotation = outfitItems[index].rotation
-                            onTransformStart()
-                        }
-                        applyRotation(canvasRotateBaseRotation + value.degrees, at: index)
+                    guard let index = selectedRedressItemIndex else { return }
+                    if !transformInProgress {
+                        canvasPinchBaseScale = redressCanvasItems[index].scale
+                        canvasRotateBaseRotation = redressCanvasItems[index].rotation
+                        onTransformStart()
                     }
+                    applyRedressRotation(canvasRotateBaseRotation + value.degrees, at: index)
                 }
                 .onEnded { value in
-                    if isRedressMode {
-                        guard let index = selectedRedressItemIndex else { return }
-                        applyRedressRotation(canvasRotateBaseRotation + value.degrees, at: index)
-                    } else {
-                        guard let index = selectedOutfitItemIndex else { return }
-                        applyRotation(canvasRotateBaseRotation + value.degrees, at: index)
-                    }
+                    guard let index = selectedRedressItemIndex else { return }
+                    applyRedressRotation(canvasRotateBaseRotation + value.degrees, at: index)
                     onTransformEnd()
                 }
         )
@@ -944,7 +1033,7 @@ struct OutfitAddView: View {
         if isRedressMode {
             redressCollageArea
         } else {
-            standardOutfitCollageArea
+            OutfitInlineCanvasView(editor: canvasEditor, wardrobeType: wardrobeType)
         }
     }
 
@@ -979,16 +1068,12 @@ struct OutfitAddView: View {
             }
     }
 
-    private var isCanvasEmpty: Bool {
-        isRedressMode ? redressCanvasItems.isEmpty : outfitItems.isEmpty
-    }
-
     private func handleBlankCanvasTap() {
         if selectedItemID != nil {
             selectedItemID = nil
             return
         }
-        if isCanvasEmpty {
+        if redressCanvasItems.isEmpty {
             openItemsSheet()
         }
     }
@@ -1124,135 +1209,23 @@ struct OutfitAddView: View {
         .contentShape(Rectangle())
     }
 
-    @ViewBuilder
-    private var standardOutfitCollageArea: some View {
-        // Layout size is locked to the square; sticker content is clipped so
-        // drag overhang never expands the List row.
-        let canvas = Color.clear
-            .frame(width: squareSize, height: squareSize)
-            .overlay {
-                standardOutfitCanvasStack
-            }
-            .clipped()
-            .contentShape(Rectangle())
-            .overlay(alignment: .trailing) {
-                if selectedItemID != nil {
-                    VStack(spacing: 0) {
-                        outfitCanvasSelectionMenu
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.top, 10)
-                    .padding(.trailing, 10)
-                }
-            }
-
-        if selectedItemID != nil {
-            canvas
-                .simultaneousGesture(canvasTransformGesture)
-        } else {
-            canvas
-        }
-    }
-
-    private var outfitCanvasSelectionMenu: some View {
-        VStack(spacing: 4) {
-            canvasMenuButton(
-                systemName: "square.filled.on.square",
-                accessibilityLabel: "Bring to front"
-            ) {
-                guard let item = selectedOutfitCanvasItem else { return }
-                bringToFront(item)
-            }
-            canvasMenuButton(
-                systemName: "square.on.square",
-                accessibilityLabel: "Push to back"
-            ) {
-                guard let item = selectedOutfitCanvasItem else { return }
-                pushOutfitItemToBack(item)
-            }
-            canvasMenuButton(
-                systemName: "plus.magnifyingglass",
-                accessibilityLabel: "Scale larger"
-            ) {
-                guard let item = selectedOutfitCanvasItem else { return }
-                scaleOutfitItem(item, by: 1.15)
-            }
-            canvasMenuButton(
-                systemName: "minus.magnifyingglass",
-                accessibilityLabel: "Scale smaller"
-            ) {
-                guard let item = selectedOutfitCanvasItem else { return }
-                scaleOutfitItem(item, by: 1 / 1.15)
-            }
-            canvasMenuButton(
-                systemName: "trash",
-                accessibilityLabel: "Remove from canvas",
-                tint: .red
-            ) {
-                guard let item = selectedOutfitCanvasItem else { return }
-                removeItem(item)
-            }
-        }
-        .padding(.vertical, 6)
-        .padding(.horizontal, 4)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        }
-    }
-
-    private var selectedOutfitCanvasItem: OutfitItem? {
-        guard let selectedItemID else { return nil }
-        return outfitItems.first(where: { $0.id == selectedItemID })
-    }
-
-    private var standardOutfitCanvasStack: some View {
-        ZStack {
-            collageBackground
-            if outfitItems.isEmpty {
-                collageEmptyPlaceholder
-            }
-            ForEach(outfitItems.sorted(by: { $0.zIndex < $1.zIndex })) { outfitItem in
-                AdaptiveOutfitItemView(
-                    outfitItem: outfitItem,
-                    canvasSize: squareSize,
-                    isSelected: selectedItemID == outfitItem.id,
-                    onPositionChanged: { newPosition in
-                        updateItemPosition(outfitItem, newPosition)
-                    },
-                    onScaleChanged: { newScale in
-                        updateItemScale(outfitItem, newScale)
-                    },
-                    onRotationChanged: { newRotation in
-                        updateItemRotation(outfitItem, newRotation)
-                    },
-                    onTransformStart: { onTransformStart() },
-                    onTransformEnd: { onTransformEnd() },
-                    onSelected: { selectItem(outfitItem) },
-                    onLongPress: { bringToFront(outfitItem) },
-                    onDelete: { removeItem(outfitItem) }
-                )
-            }
-        }
-        .frame(width: squareSize, height: squareSize)
-        .clipped()
-        .contentShape(Rectangle())
-    }
-
     // MARK: - Canvas Controls Bar
     private var draftAndClearButtons: some View {
         VStack(spacing: 0) {
             Divider()
-            Group {
-                if isRedressMode {
-                    redressCanvasControls
-                } else {
-                    standardCanvasControls
-                }
+            if isRedressMode {
+                redressCanvasControls
+                    .padding(.horizontal, 16)
+                    .padding(.vertical)
+            } else {
+                OutfitInlineEditingToolsRow(
+                    editor: canvasEditor,
+                    viewContext: viewContext,
+                    wardrobeType: wardrobeType,
+                    userId: currentUserId,
+                    isFavorite: $isFavoriteDraft
+                )
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical)
         }
     }
 
@@ -1268,21 +1241,8 @@ struct OutfitAddView: View {
         .frame(height: 15)
     }
 
-    private var standardCanvasControls: some View {
-        ZStack {
-            HStack(spacing: 16) {
-                autoGridControl
-                Spacer()
-                undoRedoButtons
-            }
-
-            clearOutfitItemsControl
-        }
-        .frame(height: 15)
-    }
-
     private var isAutoGridDisabled: Bool {
-        isRedressMode ? redressCanvasItems.isEmpty : outfitItems.isEmpty
+        redressCanvasItems.isEmpty
     }
 
     /// Tap controls (not `Button`) avoid SwiftUI List/toolbar action mix-ups.
@@ -1293,11 +1253,7 @@ struct OutfitAddView: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 guard !isAutoGridDisabled else { return }
-                if isRedressMode {
-                    autoGridRedressLayout()
-                } else {
-                    autoGridLayout()
-                }
+                autoGridRedressLayout()
             }
             .accessibilityLabel("Auto-Grid")
             .accessibilityAddTraits(.isButton)
@@ -1324,10 +1280,14 @@ struct OutfitAddView: View {
         let display = name.isEmpty
             ? (redressRecipient?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "this user")
             : name
+        let eventPart: String = {
+            guard redressEventBinding.isAttached else { return "" }
+            return " for \(redressEventBinding.displayName)"
+        }()
         if editingSuggestionId == nil {
-            return "Send this Redress to \(display)?"
+            return "Send this Redress to \(display)\(eventPart)?"
         }
-        return "Update your pending Redress for \(display)?"
+        return "Update your pending Redress for \(display)\(eventPart)?"
     }
 
     private var sendRedressToolbarButton: some View {
@@ -1340,11 +1300,11 @@ struct OutfitAddView: View {
     }
 
     private var canUndoCanvas: Bool {
-        isRedressMode ? !redressUndoStack.isEmpty : !undoStack.isEmpty
+        !redressUndoStack.isEmpty
     }
 
     private var canRedoCanvas: Bool {
-        isRedressMode ? !redressRedoStack.isEmpty : !redoStack.isEmpty
+        !redressRedoStack.isEmpty
     }
 
     private var undoRedoButtons: some View {
@@ -1371,19 +1331,6 @@ struct OutfitAddView: View {
         }
     }
 
-    private var clearOutfitItemsControl: some View {
-        Text("Clear")
-            .foregroundColor(outfitItems.isEmpty ? .secondary : .red)
-            .opacity(outfitItems.isEmpty ? 0.45 : 1)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                guard !outfitItems.isEmpty else { return }
-                clearAllItems()
-            }
-            .accessibilityLabel("Clear")
-            .accessibilityAddTraits(.isButton)
-    }
-
     private var activeOutfitForAttributes: Outfit? {
         outfitToEdit ?? attributeOutfitDraft
     }
@@ -1396,7 +1343,7 @@ struct OutfitAddView: View {
     }
 
     private var canvasItemsOrdered: [Item] {
-        outfitItems.sorted(by: { $0.zIndex < $1.zIndex }).map(\.item)
+        canvasEditor.orderedItems
     }
 
     private func itemIsWishlistMember(_ item: Item) -> Bool {
@@ -1415,22 +1362,20 @@ struct OutfitAddView: View {
         !canvasWishlistItems.isEmpty && !canvasClosetItems.isEmpty
     }
 
+    private var itemsSectionIsEmpty: Bool {
+        if isRedressMode {
+            return redressCanvasItemsOrdered.isEmpty
+        }
+        return canvasItemsOrdered.isEmpty
+    }
+
     private var itemsSectionHeaderIconName: String {
-        isItemsSectionExpanded ? "minus" : "plus"
+        if itemsSectionIsEmpty { return "plus" }
+        return isItemsSectionExpanded ? "minus" : "plus"
     }
 
     private func handleItemsSectionHeaderTap() {
-        if isRedressMode {
-            if redressCanvasItems.isEmpty {
-                openItemsSheet()
-            } else {
-                withAnimation {
-                    isItemsSectionExpanded.toggle()
-                }
-            }
-            return
-        }
-        if outfitItems.isEmpty {
+        if itemsSectionIsEmpty {
             openItemsSheet()
             return
         }
@@ -1446,8 +1391,8 @@ struct OutfitAddView: View {
     }
 
     private func selectItemOnCanvas(_ item: Item) {
-        if let outfitItem = outfitItems.first(where: { $0.item.objectID == item.objectID }) {
-            selectItem(outfitItem)
+        if let outfitItem = canvasEditor.outfitItems.first(where: { $0.item.objectID == item.objectID }) {
+            canvasEditor.selectItem(outfitItem)
         }
     }
 
@@ -1576,92 +1521,21 @@ struct OutfitAddView: View {
     // MARK: - Load Outfit for Editing
     private func loadOutfitIfEditing() {
         print("🔍 loadOutfitIfEditing called")
-        
-        guard let outfit = outfitToEdit else {
-            print("🔍 No outfit to edit — skipping load")
-            return
+        if let outfit = outfitToEdit {
+            print("🔍 outfitToEdit id=\(outfit.id?.uuidString ?? "nil"), items count=\((outfit.items?.count ?? 0))")
+            canvasEditor.beginEditing(outfit: outfit, wardrobeType: wardrobeType)
+            isFavoriteDraft = outfit.isFavorite
+            print("🔍 Loaded \(canvasEditor.outfitItems.count) outfitItems onto canvas")
+        } else {
+            print("🔍 No outfit to edit — begin creating")
+            canvasEditor.beginCreating(wardrobeType: wardrobeType)
+            isFavoriteDraft = false
         }
-        print("🔍 outfitToEdit id=\(outfit.id?.uuidString ?? "nil"), items count=\((outfit.items?.count ?? 0))")
-        
-        guard let transformationData = outfit.transformationData else {
-            print("🔍 No transformationData — will load items without position data")
-            // Fallback: load items at default positions so the canvas isn't empty
-            let items = outfit.items as? Set<Item> ?? []
-            print("🔍 Fallback: loading \(items.count) items without transformation data")
-            outfitItems = items.enumerated().map { i, item in
-                let center = CGPoint(x: squareSize / 2, y: squareSize / 2)
-                let bounds = PhotoContentBounds.contentBounds(for: item)
-                return OutfitItem(
-                    item: item,
-                    position: center,
-                    displaySize: OutfitItem.defaultDisplaySize(canvasSize: squareSize, contentAspect: bounds.aspectRatio),
-                    scale: 1.0,
-                    rotation: 0.0,
-                    zIndex: i,
-                    contentBounds: bounds
-                )
-            }
-            return
-        }
-        
-        print("🔍 transformationData size=\(transformationData.count) bytes")
-        
-        let decoder = JSONDecoder()
-        guard let savedItems = try? decoder.decode([SavedOutfitItem].self, from: transformationData) else {
-            print("❌ Failed to decode transformationData")
-            if let raw = String(data: transformationData, encoding: .utf8) {
-                print("❌ Raw transformationData: \(raw)")
-            }
-            return
-        }
-        print("🔍 Decoded \(savedItems.count) saved items")
-        
-        let items = outfit.items as? Set<Item> ?? []
-        print("🔍 Outfit has \(items.count) items in Core Data")
-        
-        outfitItems = savedItems.compactMap { savedItem in
-            print("🔍   Looking for itemID=\(savedItem.itemID)")
-            guard let item = items.first(where: {
-                $0.id?.uuidString == savedItem.itemID ||
-                $0.objectID.uriRepresentation().absoluteString == savedItem.itemID
-            }) else {
-                print("⚠️   No matching item found for itemID=\(savedItem.itemID)")
-                return nil
-            }
-            print("🔍   Matched item: \(item.id?.uuidString ?? "no-uuid")")
-            let bounds = PhotoContentBounds.contentBounds(for: item)
-            return OutfitItem(
-                item: item,
-                position: CGPoint(x: savedItem.positionX, y: savedItem.positionY),
-                displaySize: OutfitItem.defaultDisplaySize(canvasSize: squareSize, contentAspect: bounds.aspectRatio),
-                scale: savedItem.scale,
-                rotation: savedItem.rotation,
-                zIndex: savedItem.zIndex,
-                contentBounds: bounds
-            )
-        }
-        print("🔍 Loaded \(outfitItems.count) outfitItems onto canvas")
     }
 
-    // MARK: - Undo/Redo Functions
+    // MARK: - Redress Undo/Redo
     private func saveState() {
-        if isRedressMode {
-            saveRedressState()
-            return
-        }
-        let snapshots = outfitItems.map { outfitItem -> CanvasStateSnapshot in
-            return CanvasStateSnapshot(
-                itemID: outfitItem.item.objectID.uriRepresentation().absoluteString,
-                outfitItemID: outfitItem.id,
-                positionX: outfitItem.position.x,
-                positionY: outfitItem.position.y,
-                scale: outfitItem.scale,
-                rotation: outfitItem.rotation,
-                zIndex: outfitItem.zIndex
-            )
-        }
-        undoStack.append(CanvasState(snapshots: snapshots))
-        redoStack.removeAll()
+        saveRedressState()
     }
 
     private func saveRedressState() {
@@ -1711,25 +1585,7 @@ struct OutfitAddView: View {
     }
 
     private func undo() {
-        if isRedressMode {
-            undoRedress()
-            return
-        }
-        guard !undoStack.isEmpty else { return }
-        let currentSnapshots = outfitItems.map { outfitItem -> CanvasStateSnapshot in
-            return CanvasStateSnapshot(
-                itemID: outfitItem.item.objectID.uriRepresentation().absoluteString,
-                outfitItemID: outfitItem.id,
-                positionX: outfitItem.position.x,
-                positionY: outfitItem.position.y,
-                scale: outfitItem.scale,
-                rotation: outfitItem.rotation,
-                zIndex: outfitItem.zIndex
-            )
-        }
-        redoStack.append(CanvasState(snapshots: currentSnapshots))
-        let previousState = undoStack.removeLast()
-        restoreState(previousState)
+        undoRedress()
     }
 
     private func undoRedress() {
@@ -1740,25 +1596,7 @@ struct OutfitAddView: View {
     }
 
     private func redo() {
-        if isRedressMode {
-            redoRedress()
-            return
-        }
-        guard !redoStack.isEmpty else { return }
-        let currentSnapshots = outfitItems.map { outfitItem -> CanvasStateSnapshot in
-            return CanvasStateSnapshot(
-                itemID: outfitItem.item.objectID.uriRepresentation().absoluteString,
-                outfitItemID: outfitItem.id,
-                positionX: outfitItem.position.x,
-                positionY: outfitItem.position.y,
-                scale: outfitItem.scale,
-                rotation: outfitItem.rotation,
-                zIndex: outfitItem.zIndex
-            )
-        }
-        undoStack.append(CanvasState(snapshots: currentSnapshots))
-        let nextState = redoStack.removeLast()
-        restoreState(nextState)
+        redoRedress()
     }
 
     private func redoRedress() {
@@ -1766,25 +1604,6 @@ struct OutfitAddView: View {
         redressUndoStack.append(RedressCanvasState(snapshots: currentRedressSnapshots()))
         let nextState = redressRedoStack.removeLast()
         restoreRedressState(nextState)
-    }
-
-    private func restoreState(_ state: CanvasState) {
-        outfitItems = state.snapshots.compactMap { snapshot in
-            guard let url = URL(string: snapshot.itemID),
-                  let objectID = viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url),
-                  let item = try? viewContext.existingObject(with: objectID) as? Item else { return nil }
-
-            let bounds = PhotoContentBounds.contentBounds(for: item)
-            return OutfitItem(
-                item: item,
-                position: CGPoint(x: snapshot.positionX, y: snapshot.positionY),
-                displaySize: OutfitItem.defaultDisplaySize(canvasSize: squareSize, contentAspect: bounds.aspectRatio),
-                scale: snapshot.scale,
-                rotation: snapshot.rotation,
-                zIndex: snapshot.zIndex,
-                contentBounds: bounds
-            )
-        }
     }
 
     private func restoreRedressState(_ state: RedressCanvasState) {
@@ -1826,36 +1645,13 @@ struct OutfitAddView: View {
             } else {
                 selectedItemID = nil
             }
-            isItemsSectionExpanded = !redressCanvasItems.isEmpty
+            if redressCanvasItems.isEmpty {
+                isItemsSectionExpanded = false
+            }
         }
     }
 
     // MARK: - Helper Functions
-    private func addItemToOutfit(_ item: Item) {
-        guard !isRedressMode else { return }
-        guard !outfitItems.contains(where: { $0.item.objectID == item.objectID }) else { return }
-        saveState()
-
-        let center = CGPoint(x: squareSize / 2, y: squareSize / 2)
-        let bounds = PhotoContentBounds.contentBounds(for: item)
-        let outfitItem = OutfitItem(
-            item: item,
-            position: center,
-            displaySize: OutfitItem.defaultDisplaySize(canvasSize: squareSize, contentAspect: bounds.aspectRatio),
-            scale: 1.0,
-            rotation: 0.0,
-            zIndex: outfitItems.count,
-            contentBounds: bounds
-        )
-
-        outfitItems.append(outfitItem)
-        selectedItemID = outfitItem.id
-        if !isItemsSectionExpanded {
-            withAnimation {
-                isItemsSectionExpanded = true
-            }
-        }
-    }
 
     // MARK: - Redress canvas
 
@@ -1871,7 +1667,7 @@ struct OutfitAddView: View {
         }
 
         guard redressCanvasItems.isEmpty else {
-            isItemsSectionExpanded = !redressCanvasItems.isEmpty
+            isItemsSectionExpanded = true
             return
         }
 
@@ -1976,7 +1772,7 @@ struct OutfitAddView: View {
                             zIndex: saved?.zIndex ?? index
                         )
                     }
-                    isItemsSectionExpanded = !redressCanvasItems.isEmpty
+                    isItemsSectionExpanded = true
                 }
             }
         } catch {
@@ -2121,6 +1917,24 @@ struct OutfitAddView: View {
         }
     }
 
+    private func loadRedressEventsAvailabilityIfNeeded() async {
+        guard isRedressMode, let recipient = redressRecipient, !didLoadRedressEventsAvailability else { return }
+        didLoadRedressEventsAvailability = true
+        do {
+            let targets = try await supabaseService.fetchRedressTargetEvents(recipientId: recipient.userId)
+            // Sheet is useful when there is at least one real event or the synthetic OOTD row.
+            let hasTargets = !targets.isEmpty
+            await MainActor.run {
+                showsRedressEventsSection = hasTargets || redressEventBinding.isAttached
+            }
+        } catch {
+            await MainActor.run {
+                // Keep section if already pre-bound from upcoming row.
+                showsRedressEventsSection = redressEventBinding.isAttached
+            }
+        }
+    }
+
     private func clearRedressItems(recordHistory: Bool = true) {
         if recordHistory {
             saveState()
@@ -2171,36 +1985,6 @@ struct OutfitAddView: View {
         }
     }
 
-    private func applyScale(_ scale: CGFloat, at index: Int) {
-        var item = outfitItems[index]
-        item.scale = scale
-        outfitItems[index] = item
-    }
-
-    private func applyRotation(_ rotation: Double, at index: Int) {
-        var item = outfitItems[index]
-        item.rotation = rotation
-        outfitItems[index] = item
-    }
-
-    private func updateItemPosition(_ outfitItem: OutfitItem, _ newPosition: CGPoint) {
-        if let index = outfitItems.firstIndex(where: { $0.id == outfitItem.id }) {
-            outfitItems[index].position = newPosition
-        }
-    }
-
-    private func updateItemScale(_ outfitItem: OutfitItem, _ newScale: CGFloat) {
-        if let index = outfitItems.firstIndex(where: { $0.id == outfitItem.id }) {
-            outfitItems[index].scale = newScale
-        }
-    }
-
-    private func updateItemRotation(_ outfitItem: OutfitItem, _ newRotation: Double) {
-        if let index = outfitItems.firstIndex(where: { $0.id == outfitItem.id }) {
-            outfitItems[index].rotation = newRotation
-        }
-    }
-
     private func onTransformStart() {
         if !transformInProgress {
             transformInProgress = true
@@ -2212,279 +1996,67 @@ struct OutfitAddView: View {
         transformInProgress = false
     }
 
-    private func selectItem(_ outfitItem: OutfitItem) {
-        selectedItemID = outfitItem.id
-    }
-
-    private func bringToFront(_ outfitItem: OutfitItem) {
-        saveState()
-        let maxZIndex = outfitItems.map { $0.zIndex }.max() ?? 0
-        if let index = outfitItems.firstIndex(where: { $0.id == outfitItem.id }) {
-            outfitItems[index].zIndex = maxZIndex + 1
-        }
-        selectedItemID = outfitItem.id
-    }
-
-    private func pushOutfitItemToBack(_ outfitItem: OutfitItem) {
-        saveState()
-        let minZIndex = outfitItems.map(\.zIndex).min() ?? 0
-        if let index = outfitItems.firstIndex(where: { $0.id == outfitItem.id }) {
-            outfitItems[index].zIndex = minZIndex - 1
-        }
-        selectedItemID = outfitItem.id
-    }
-
-    private func scaleOutfitItem(_ outfitItem: OutfitItem, by factor: CGFloat) {
-        guard let index = outfitItems.firstIndex(where: { $0.id == outfitItem.id }) else { return }
-        let next = max(0.3, min(4.0, outfitItems[index].scale * factor))
-        guard abs(next - outfitItems[index].scale) > 0.0001 else { return }
-        saveState()
-        updateItemScale(outfitItem, next)
-        selectedItemID = outfitItem.id
-    }
-
-    private func removeItem(_ outfitItem: OutfitItem) {
-        saveState()
-        outfitItems.removeAll { $0.id == outfitItem.id }
-        if selectedItemID == outfitItem.id {
-            selectedItemID = nil
-        }
-    }
-
-    private func clearAllItems() {
-        saveState()
-        selectedItemID = nil
-        withAnimation(.spring()) {
-            outfitItems.removeAll()
-        }
-    }
-
-    private func autoGridLayout() {
-        guard !outfitItems.isEmpty else { return }
-        saveState()
-        selectedItemID = nil
-
-        let count = outfitItems.count
-        let columns: Int
-        let rows: Int
-        switch count {
-        case 1:
-            columns = 1
-            rows = 1
-        case 2:
-            columns = 2
-            rows = 1
-        case 3, 4:
-            columns = 2
-            rows = 2
-        default:
-            columns = Int(ceil(sqrt(Double(count))))
-            rows = Int(ceil(Double(count) / Double(columns)))
-        }
-
-        let gap: CGFloat = 8
-        let cellWidth = (squareSize - gap * CGFloat(columns - 1)) / CGFloat(columns)
-        let cellHeight = (squareSize - gap * CGFloat(rows - 1)) / CGFloat(rows)
-        let padding: CGFloat = 0.88
-
-        let sortedIndices = outfitItems.indices.sorted {
-            outfitItems[$0].zIndex < outfitItems[$1].zIndex
-        }
-
-        withAnimation(.spring()) {
-            for (layoutIndex, itemIndex) in sortedIndices.enumerated() {
-                let column = layoutIndex % columns
-                let row = layoutIndex / columns
-                let centerX = CGFloat(column) * (cellWidth + gap) + cellWidth / 2
-                let centerY = CGFloat(row) * (cellHeight + gap) + cellHeight / 2
-
-                var item = outfitItems[itemIndex]
-                item.position = CGPoint(x: centerX, y: centerY)
-                item.rotation = 0
-                item.zIndex = layoutIndex
-
-                let fitScale = min(
-                    cellWidth * padding / max(item.displaySize.width, 1),
-                    cellHeight * padding / max(item.displaySize.height, 1)
-                )
-                item.scale = max(0.3, min(4.0, fitScale))
-                outfitItems[itemIndex] = item
-            }
-        }
-    }
-
-    private func removeItemFromCanvas(_ item: Item) {
-        saveState()
-        selectedItemID = nil
-        withAnimation(.spring()) {
-            outfitItems.removeAll { $0.item.objectID == item.objectID }
-        }
-    }
-
     private func saveOutfit() {
-        selectedItemID = nil
-        guard captureCollageAsImage() != nil else {
+        ensureAttributeOutfitDraft()
+        guard let outfit = outfitToEdit ?? attributeOutfitDraft else { return }
+        outfit.isFavorite = isFavoriteDraft
+
+        let outcome = canvasEditor.attemptSave(
+            outfit: outfit,
+            userId: authSession.userId?.uuidString,
+            wardrobeMembershipOnSave: wardrobeMembershipOnSave,
+            viewContext: viewContext
+        )
+        switch outcome {
+        case .saved:
+            attributeOutfitDraft = nil
+            showingSaveAlert = true
+        case .failedCapture:
             print("Failed to capture collage image")
-            return
-        }
-
-        let canvasItemIds = outfitItems.compactMap { $0.item.id }
-        if let userId = authSession.userId?.uuidString,
-           let duplicate = findDuplicateOutfit(
-               matchingItemIds: canvasItemIds,
-               userId: userId,
-               excluding: [outfitToEdit, attributeOutfitDraft].compactMap { $0 },
-               in: viewContext
-           ) {
+        case .duplicate(let duplicate):
             localDuplicateOutfit = duplicate
-            return
-        }
-
-        let missing = itemsMissingFromMembershipWardrobe()
-        if !missing.isEmpty {
-            pendingMembershipAddCount = missing.count
+        case .needsMembershipConfirmation(let count):
+            pendingMembershipAddCount = count
             showWardrobeMembershipAlert = true
-            return
         }
-
-        performSaveOutfit()
-    }
-
-    private func itemsMissingFromMembershipWardrobe() -> [Item] {
-        guard let wardrobe = wardrobeMembershipOnSave else { return [] }
-        let wardrobeID = wardrobe.objectID
-        var seen = Set<NSManagedObjectID>()
-        var missing: [Item] = []
-        for outfitItem in outfitItems {
-            let item = outfitItem.item
-            guard seen.insert(item.objectID).inserted else { continue }
-            let wardrobes = item.wardrobes as? Set<Wardrobe> ?? []
-            if !wardrobes.contains(where: { $0.objectID == wardrobeID }) {
-                missing.append(item)
-            }
-        }
-        return missing
     }
 
     private func addPendingItemsToMembershipWardrobeAndSave() {
-        guard let wardrobe = wardrobeMembershipOnSave else {
-            pendingMembershipAddCount = 0
-            performSaveOutfit()
-            return
-        }
-        let missing = itemsMissingFromMembershipWardrobe()
-        for item in missing {
-            wardrobe.addToItems(item)
-            setUpdatedAt(item)
-        }
-        pendingMembershipAddCount = 0
-        performSaveOutfit()
-        for item in missing {
-            SyncService.shared.syncItemIfNeeded(item)
-        }
-    }
-
-    private func performSaveOutfit() {
-        guard let collageImage = captureCollageAsImage() else {
-            print("Failed to capture collage image")
-            return
-        }
-
         ensureAttributeOutfitDraft()
         guard let outfit = outfitToEdit ?? attributeOutfitDraft else { return }
-
-        if let imageData = collageImage.processForStorage() {
-            outfit.image = imageData
-        }
-
-        if outfitToEdit != nil {
-            outfit.removeFromItems(outfit.items ?? NSSet())
-        }
-
-        for outfitItem in outfitItems {
-            outfit.addToItems(outfitItem.item)
-        }
-
-        let savedItems = outfitItems.map { outfitItem -> SavedOutfitItem in
-            return SavedOutfitItem(
-                itemID: outfitItem.item.id?.uuidString ?? "",
-                positionX: outfitItem.position.x,
-                positionY: outfitItem.position.y,
-                scale: outfitItem.scale,
-                rotation: outfitItem.rotation,
-                zIndex: outfitItem.zIndex
-            )
-        }
-
-        let encoder = JSONEncoder()
-        if let transformationData = try? encoder.encode(savedItems) {
-            outfit.transformationData = transformationData
-        }
-
-        outfit.isDraft = false
-        if outfitToEdit == nil || outfit.createdAt == nil {
-            outfit.createdAt = Date()
-        }
-        setUpdatedAt(outfit)
+        outfit.isFavorite = isFavoriteDraft
+        canvasEditor.addPendingItemsToMembershipWardrobeAndSave(
+            outfit: outfit,
+            wardrobeMembershipOnSave: wardrobeMembershipOnSave,
+            viewContext: viewContext
+        )
+        pendingMembershipAddCount = 0
         attributeOutfitDraft = nil
-
-        do {
-            try viewContext.save()
-            SyncService.shared.syncOutfitIfNeeded(outfit)
-            showingSaveAlert = true
-        } catch {
-            print("Error saving outfit: \(error)")
-        }
+        showingSaveAlert = true
     }
 
     private func saveDraft() {
-        selectedItemID = nil
-        guard let collageImage = captureCollageAsImage() else {
+        ensureAttributeOutfitDraft()
+        let draft = attributeOutfitDraft ?? Outfit(context: viewContext)
+        guard canvasEditor.captureCollageAsImage() != nil else {
             print("Failed to capture collage image")
             return
         }
-
-        ensureAttributeOutfitDraft()
-        let draft = attributeOutfitDraft ?? Outfit(context: viewContext)
-        if attributeOutfitDraft == nil {
-            draft.id = UUID()
-            draft.userId = authSession.userId?.uuidString
-            draft.timestamp = Date()
+        draft.isFavorite = isFavoriteDraft
+        canvasEditor.saveDraft(draft: draft, viewContext: viewContext) { outfit in
+            outfit.isFavorite = isFavoriteDraft
+            if outfit.id == nil {
+                outfit.id = UUID()
+            }
+            if outfit.userId == nil {
+                outfit.userId = authSession.userId?.uuidString
+            }
+            if outfit.timestamp == nil {
+                outfit.timestamp = Date()
+            }
         }
-        draft.isDraft = true
-
-        if let imageData = collageImage.processForStorage() {
-            draft.image = imageData
-        }
-
-        for outfitItem in outfitItems {
-            draft.addToItems(outfitItem.item)
-        }
-
-        let savedItems = outfitItems.map { outfitItem -> SavedOutfitItem in
-            return SavedOutfitItem(
-                itemID: outfitItem.item.id?.uuidString ?? "",
-                positionX: outfitItem.position.x,
-                positionY: outfitItem.position.y,
-                scale: outfitItem.scale,
-                rotation: outfitItem.rotation,
-                zIndex: outfitItem.zIndex
-            )
-        }
-
-        let encoder = JSONEncoder()
-        if let transformationData = try? encoder.encode(savedItems) {
-            draft.transformationData = transformationData
-        }
-
-        do {
-            try viewContext.save()
-            SyncService.shared.syncOutfitIfNeeded(draft)
-            attributeOutfitDraft = nil
-            showingDraftSaveAlert = true
-        } catch {
-            print("Error saving draft: \(error)")
-        }
+        attributeOutfitDraft = nil
+        showingDraftSaveAlert = true
     }
 
     private func submitRedressSuggestion() {
@@ -2499,6 +2071,7 @@ struct OutfitAddView: View {
             defer { Task { @MainActor in isSendingRedress = false } }
             do {
                 let itemIds = redressCanvasItems.map(\.item.id)
+                let eventBinding = await MainActor.run { redressEventBinding }
 
                 if let duplicate = try await supabaseService.findRecipientDuplicateOutfit(
                     recipientId: recipient.userId,
@@ -2551,7 +2124,10 @@ struct OutfitAddView: View {
                     proposedNotes: proposedNotes?.isEmpty == true ? nil : proposedNotes,
                     imageURL: imageURL,
                     transformationJSON: transformationJSON,
-                    itemIds: itemIds
+                    itemIds: itemIds,
+                    eventId: eventBinding.isAttached ? eventBinding.eventId : nil,
+                    proposedDate: eventBinding.isAttached ? eventBinding.proposedDateString : nil,
+                    targetKind: eventBinding.isAttached ? eventBinding.targetKind : .none
                 )
                 if isEditingExisting {
                     _ = try await supabaseService.updatePendingOutfitSuggestion(payload)
@@ -2580,38 +2156,6 @@ struct OutfitAddView: View {
                 }
             }
         }
-    }
-
-    private func captureCollageAsImage() -> UIImage? {
-        let size = squareSize
-
-        let captureView = Canvas { ctx, _ in
-            for outfitItem in outfitItems.sorted(by: { $0.zIndex < $1.zIndex }) {
-                guard let primaryPhoto = (outfitItem.item.photos as? Set<Photo>)?.first(where: { $0.isPrimary }),
-                      let photoData = primaryPhoto.data,
-                      let uiImage = UIImage(data: photoData) else { continue }
-
-                let center = outfitItem.position
-                let scaledW = outfitItem.displaySize.width * outfitItem.scale
-                let scaledH = outfitItem.displaySize.height * outfitItem.scale
-
-                ctx.translateBy(x: center.x, y: center.y)
-                ctx.rotate(by: Angle.degrees(outfitItem.rotation))
-
-                let drawImage = uiImage.cropped(toNormalizedBounds: outfitItem.contentBounds) ?? uiImage
-                let drawRect = CGRect(x: -scaledW / 2, y: -scaledH / 2, width: scaledW, height: scaledH)
-                ctx.draw(Image(uiImage: drawImage).resizable(), in: drawRect)
-
-                ctx.rotate(by: Angle.degrees(-outfitItem.rotation))
-                ctx.translateBy(x: -center.x, y: -center.y)
-            }
-        }
-        .background(Color(.systemBackground))
-        .frame(width: size, height: size)
-
-        let renderer = ImageRenderer(content: captureView)
-        renderer.scale = UIScreen.main.scale
-        return renderer.uiImage
     }
 
     private func captureRedressCollageAsImage() async -> UIImage? {
@@ -2721,6 +2265,7 @@ struct CanvasStateSnapshot: Codable {
     let scale: CGFloat
     let rotation: Double
     let zIndex: Int
+    var isPinned: Bool = false
 }
 
 struct CanvasState {
@@ -2761,6 +2306,8 @@ struct OutfitItem: Identifiable {
     var rotation: Double
     var zIndex: Int
     let contentBounds: NormalizedContentBounds
+    /// When true, Randomize keeps this item and only refreshes unpinned canvas items.
+    var isPinned: Bool
     var contentAspect: CGFloat { contentBounds.aspectRatio }
 
     init(
@@ -2770,7 +2317,8 @@ struct OutfitItem: Identifiable {
         scale: CGFloat,
         rotation: Double,
         zIndex: Int,
-        contentBounds: NormalizedContentBounds? = nil
+        contentBounds: NormalizedContentBounds? = nil,
+        isPinned: Bool = false
     ) {
         self.item = item
         self.position = position
@@ -2779,6 +2327,7 @@ struct OutfitItem: Identifiable {
         self.rotation = rotation
         self.zIndex = zIndex
         self.contentBounds = contentBounds ?? PhotoContentBounds.contentBounds(for: item)
+        self.isPinned = isPinned
     }
 
     /// Default on-canvas size for a new item (~45% of canvas long edge, tight to content aspect).
@@ -2805,6 +2354,7 @@ struct AdaptiveOutfitItemView: View {
     let onSelected: () -> Void
     let onLongPress: () -> Void
     let onDelete: () -> Void
+    var onTogglePin: (() -> Void)? = nil
 
     // Local gesture state
     @State private var dragOffset: CGSize = .zero
@@ -2818,6 +2368,8 @@ struct AdaptiveOutfitItemView: View {
 
     private let deleteButtonSize: CGFloat = 24
     private let deleteHitTargetSize: CGFloat = 44
+    private let pinButtonSize: CGFloat = 22
+    private let pinHitTargetSize: CGFloat = 44
 
     init(outfitItem: OutfitItem, canvasSize: CGFloat, isSelected: Bool,
          onPositionChanged: @escaping (CGPoint) -> Void,
@@ -2827,7 +2379,8 @@ struct AdaptiveOutfitItemView: View {
          onTransformEnd: @escaping () -> Void,
          onSelected: @escaping () -> Void,
          onLongPress: @escaping () -> Void,
-         onDelete: @escaping () -> Void) {
+         onDelete: @escaping () -> Void,
+         onTogglePin: (() -> Void)? = nil) {
         self.outfitItem = outfitItem
         self.canvasSize = canvasSize
         self.isSelected = isSelected
@@ -2839,6 +2392,7 @@ struct AdaptiveOutfitItemView: View {
         self.onSelected = onSelected
         self.onLongPress = onLongPress
         self.onDelete = onDelete
+        self.onTogglePin = onTogglePin
         _rotation = State(initialValue: outfitItem.rotation)
         _baseRotation = State(initialValue: outfitItem.rotation)
         _dragCenter = State(initialValue: outfitItem.position)
@@ -2853,11 +2407,20 @@ struct AdaptiveOutfitItemView: View {
     private var itemSize: CGSize { outfitItem.displaySize }
 
     private var deleteButtonPosition: CGPoint {
+        cornerPosition(localX: 1, localY: -1)
+    }
+
+    private var pinButtonPosition: CGPoint {
+        cornerPosition(localX: 1, localY: 1)
+    }
+
+    /// Corner in item-local space (±1, ±1), mapped through current rotation into canvas coords.
+    private func cornerPosition(localX: CGFloat, localY: CGFloat) -> CGPoint {
         let halfW = (itemSize.width * scaleMultiplier) / 2
         let halfH = (itemSize.height * scaleMultiplier) / 2
         let rad = rotation * .pi / 180.0
-        let x = halfW * cos(rad) - (-halfH) * sin(rad)
-        let y = halfW * sin(rad) + (-halfH) * cos(rad)
+        let x = (localX * halfW) * cos(rad) - (localY * halfH) * sin(rad)
+        let y = (localX * halfW) * sin(rad) + (localY * halfH) * cos(rad)
         return CGPoint(x: effectiveCenter.x + x, y: effectiveCenter.y + y)
     }
 
@@ -2899,6 +2462,26 @@ struct AdaptiveOutfitItemView: View {
                 .frame(width: deleteHitTargetSize, height: deleteHitTargetSize)
                 .position(deleteButtonPosition)
                 .allowsHitTesting(!isLongPressing)
+
+                if let onTogglePin {
+                    Button(action: onTogglePin) {
+                        Image(systemName: outfitItem.isPinned ? "pin.fill" : "pin")
+                            .foregroundColor(.accentColor)
+                            .background(
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: pinButtonSize + 4, height: pinButtonSize + 4)
+                            )
+                            .font(.system(size: pinButtonSize, weight: .semibold))
+                            .frame(width: pinHitTargetSize, height: pinHitTargetSize)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .frame(width: pinHitTargetSize, height: pinHitTargetSize)
+                    .position(pinButtonPosition)
+                    .allowsHitTesting(!isLongPressing)
+                    .accessibilityLabel(outfitItem.isPinned ? "Unpin item" : "Pin item")
+                }
             }
         }
         // Lock layout to the canvas square; parent/stack clipping handles sticker overhang.

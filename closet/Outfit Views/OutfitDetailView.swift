@@ -39,6 +39,7 @@ struct OutfitDetailView: View {
     @State private var isLikeBusy = false
     
     @State private var isEditingOutfit = false
+    @StateObject private var canvasEditor = OutfitInlineCanvasController()
     /// Inline hero: 0 = collage (tshirt), 1 = worn (person).
     @State private var heroCarouselPage: Int = 0
     @State private var cachedCollageUIImage: UIImage?
@@ -74,9 +75,16 @@ struct OutfitDetailView: View {
     private var editWardrobeType: String {
         (initialWardrobe?.type ?? "closet").lowercased() == "wishlist" ? "wishlist" : "closet"
     }
+
+    private var wardrobeMembershipOnSave: Wardrobe? {
+        (initialWardrobe?.isDefault != true) ? initialWardrobe : nil
+    }
     
     // Computed property to get ordered items array (preserves insertion order from canvas)
     private var orderedItems: [Item] {
+        if isEditingOutfit {
+            return canvasEditor.orderedItems
+        }
         // Try to use transformationData first (preserves order from canvas)
         if let transformationData = outfit.transformationData {
             let decoder = JSONDecoder()
@@ -137,6 +145,11 @@ struct OutfitDetailView: View {
     private var showsCalendarActions: Bool {
         !isReadOnly && !isWishlistOutfit && pastWornEventCount > 0
     }
+
+    /// OOTD “saved as items” preview draft — not yet in the closet.
+    private var isUnsavedDraft: Bool {
+        outfit.isDraft == true
+    }
     
     var body: some View {
         VStack(spacing: 0) {
@@ -144,44 +157,58 @@ struct OutfitDetailView: View {
                 Section {
                     outfitDisplayArea
 
-                    SocialEngagementActionsRow(
-                        segmentSelection: Binding(
-                            get: { heroCarouselPage == 0 ? .tshirt : .worn },
-                            set: { segment in
-                                withAnimation {
-                                    heroCarouselPage = segment == .tshirt ? 0 : 1
+                    if isEditingOutfit {
+                        OutfitInlineEditingToolsRow(
+                            editor: canvasEditor,
+                            viewContext: viewContext,
+                            wardrobeType: editWardrobeType,
+                            userId: authSession.userId?.uuidString,
+                            isFavorite: Binding(
+                                get: { outfit.isFavorite },
+                                set: { _ in }
+                            ),
+                            onFavoriteToggle: { toggleOwnFavorite() }
+                        )
+                    } else {
+                        SocialEngagementActionsRow(
+                            segmentSelection: Binding(
+                                get: { heroCarouselPage == 0 ? .tshirt : .worn },
+                                set: { segment in
+                                    withAnimation {
+                                        heroCarouselPage = segment == .tshirt ? 0 : 1
+                                    }
                                 }
-                            }
-                        ),
-                        favoriteSelection: isViewingOwnContent ? outfit.isFavorite : isLikedByMe,
-                        likeCount: isReadOnly ? likeCount : nil,
-                        calendarCount: showsCalendarActions
-                            ? pastWornEventCount
-                            : nil,
-                        showsLikeButton: true,
-                        isLikeInteractive: isReadOnly ? canToggleSocialLike : true,
-                        showsCalendarButton: showsCalendarActions,
-                        showsShareButton: appCapabilities.enablesFriendsAndSharing,
-                        showsWornSegment: outfit.wornImage != nil || !isReadOnly,
-                        onLike: {
-                            if isReadOnly {
-                                toggleSocialLike()
-                            } else {
-                                withAnimation {
-                                    toggleOwnFavorite()
+                            ),
+                            favoriteSelection: isViewingOwnContent ? outfit.isFavorite : isLikedByMe,
+                            likeCount: isReadOnly ? likeCount : nil,
+                            calendarCount: showsCalendarActions
+                                ? pastWornEventCount
+                                : nil,
+                            showsLikeButton: !isUnsavedDraft,
+                            isLikeInteractive: isReadOnly ? canToggleSocialLike : true,
+                            showsCalendarButton: showsCalendarActions,
+                            showsShareButton: !isUnsavedDraft && appCapabilities.enablesFriendsAndSharing,
+                            showsWornSegment: outfit.wornImage != nil || !isReadOnly,
+                            onLike: {
+                                if isReadOnly {
+                                    toggleSocialLike()
+                                } else {
+                                    withAnimation {
+                                        toggleOwnFavorite()
+                                    }
                                 }
-                            }
-                        },
-                        onCalendar: {},
-                        onShare: { showShareFriendsSheet = true }
-                    )
+                            },
+                            onCalendar: {},
+                            onShare: { showShareFriendsSheet = true }
+                        )
+                    }
                 }
                 .listRowInsets(EdgeInsets(.zero))
                 .listRowSeparator(.hidden)
                 .listSectionSpacing(0)
 
                 Section {
-                    if isItemsSectionExpanded {
+                    if isItemsSectionExpanded && !orderedItems.isEmpty {
                         featuredItemsContent
                             .transition(.opacity.combined(with: .slide))
                     }
@@ -196,9 +223,7 @@ struct OutfitDetailView: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        withAnimation {
-                            isItemsSectionExpanded.toggle()
-                        }
+                        handleItemsSectionHeaderTap()
                     }
                 }
                 .listRowInsets(EdgeInsets(.zero))
@@ -270,9 +295,11 @@ struct OutfitDetailView: View {
             }
             .listStyle(.plain)
             .scrollIndicators(.hidden)
+            .scrollDisabled(isEditingOutfit && canvasEditor.selectedItemID != nil)
         }
-        .navigationTitle("Outfit Details")
+        .navigationTitle(isUnsavedDraft && !isEditingOutfit ? "" : (isEditingOutfit ? "Edit Outfit" : "Outfit Details"))
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(isEditingOutfit)
         .modifier(OutfitDetailNestedItemDestinationModifier(
             navigationPath: navigationPath,
             selectedItemURIForNavigation: $selectedItemURIForNavigation,
@@ -281,15 +308,17 @@ struct OutfitDetailView: View {
         ))
         .onAppear {
             // Always land on collage first; a pending worn selection re-applies after (and async).
-            heroCarouselPage = 0
-            applyPendingWornHeroSelectionIfNeeded(clearAfterApplying: true)
+            if !isEditingOutfit {
+                heroCarouselPage = 0
+                applyPendingWornHeroSelectionIfNeeded(clearAfterApplying: true)
+            }
             refreshOutfitHeroImageCache()
             viewContext.refresh(outfit, mergeChanges: true)
             if isReadOnly {
                 // Match ReadOnlyOutfitDetailView: attributes expanded; items/history collapsed.
                 isItemsSectionExpanded = false
                 isHistoryExpanded = false
-            } else {
+            } else if !isEditingOutfit {
                 isItemsSectionExpanded = !orderedItems.isEmpty
             }
         }
@@ -297,7 +326,9 @@ struct OutfitDetailView: View {
             // Real navigation pop (not a covering sheet/cover): drop pending worn intent.
             guard !isCoveringModalPresented else { return }
             pendingSelectWornHero = false
-            heroCarouselPage = 0
+            if !isEditingOutfit {
+                heroCarouselPage = 0
+            }
         }
         .task(id: outfit.id) {
             await loadRedressSuggestionContextIfNeeded()
@@ -306,7 +337,39 @@ struct OutfitDetailView: View {
             }
         }
         .toolbar {
-            if !isReadOnly {
+            if isEditingOutfit {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    OutfitEditCancelToolbarButton {
+                        canvasEditor.requestCancel {
+                            exitInlineEditing(refreshHero: false)
+                        }
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Save") {
+                        saveInlineOutfitEdits()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(canvasEditor.outfitItems.isEmpty)
+                }
+            } else if isUnsavedDraft {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Text("Outfit Details")
+                            .font(.headline)
+                        Text("Not Saved")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Save") {
+                        saveUnsavedDraftOutfit()
+                    }
+                    .fontWeight(.semibold)
+                }
+            } else if !isReadOnly {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     if currentOutfitHeroUIImage() != nil {
                         Button {
@@ -329,19 +392,78 @@ struct OutfitDetailView: View {
                 }
             }
         }
-        .fullScreenCover(isPresented: Binding(
-            get: { !isReadOnly && isEditingOutfit },
-            set: { isEditingOutfit = $0 }
-        ), onDismiss: refreshOutfitHeroImageCache) {
-            NavigationView {
-                OutfitAddView(
-                    outfitToEdit: outfit,
+        .sheet(isPresented: $canvasEditor.isItemsSheetPresented) {
+            NavigationStack {
+                OutfitItemSelectionView(
                     wardrobeType: editWardrobeType,
+                    lockWardrobeSource: lockWardrobeSource,
                     initialWardrobe: initialWardrobe,
-                    lockWardrobeSource: false,
-                    wardrobeMembershipOnSave: (initialWardrobe?.isDefault != true) ? initialWardrobe : nil
+                    itemTypeSegment: $canvasEditor.itemsSheetItemTypeSegment,
+                    isOnCanvas: { item in
+                        canvasEditor.outfitItems.contains(where: { $0.item.objectID == item.objectID })
+                    },
+                    canvasItemCount: canvasEditor.outfitItems.count,
+                    canvasItems: canvasEditor.outfitItems.map(\.item),
+                    onAddItem: { item in
+                        canvasEditor.addItem(item) {
+                            if !isItemsSectionExpanded {
+                                withAnimation { isItemsSectionExpanded = true }
+                            }
+                        }
+                    },
+                    onRemoveFromCanvas: { item in
+                        canvasEditor.removeItemFromCanvas(item)
+                    },
+                    onSelectCanvasItem: { item in
+                        if let outfitItem = canvasEditor.outfitItems.first(where: { $0.item.objectID == item.objectID }) {
+                            canvasEditor.selectItem(outfitItem)
+                        }
+                    },
+                    initialSheetTab: canvasEditor.outfitItems.isEmpty ? .wardrobe : .added
                 )
+                .id(canvasEditor.itemsSheetSessionID)
             }
+            .presentationDetents([.medium, .large], selection: $canvasEditor.itemsSheetDetent)
+            .presentationDragIndicator(.visible)
+            .presentationContentInteraction(.scrolls)
+        }
+        .alert("Discard Changes?", isPresented: $canvasEditor.showDiscardChangesConfirmation) {
+            Button("Keep Editing", role: .cancel) {}
+            Button("Discard", role: .destructive) {
+                canvasEditor.confirmDiscard {
+                    exitInlineEditing(refreshHero: false)
+                }
+            }
+        } message: {
+            Text("You have unsaved canvas edits. Discard them?")
+        }
+        .alert(
+            "Outfit Already Exists",
+            isPresented: Binding(
+                get: { canvasEditor.localDuplicateOutfit != nil },
+                set: { if !$0 { canvasEditor.localDuplicateOutfit = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                canvasEditor.localDuplicateOutfit = nil
+            }
+        } message: {
+            Text("You already have an outfit with these items.")
+        }
+        .alert("Add Items to Wardrobe?", isPresented: $canvasEditor.showWardrobeMembershipAlert) {
+            Button("Cancel", role: .cancel) {
+                canvasEditor.pendingMembershipAddCount = 0
+            }
+            Button("Add & Save") {
+                canvasEditor.addPendingItemsToMembershipWardrobeAndSave(
+                    outfit: outfit,
+                    wardrobeMembershipOnSave: wardrobeMembershipOnSave,
+                    viewContext: viewContext
+                )
+                exitInlineEditing(refreshHero: true)
+            }
+        } message: {
+            Text(wardrobeMembershipAlertMessage)
         }
         .fullScreenCover(isPresented: $isOutfitImageFullScreen) {
             fullScreenOutfitImageView()
@@ -444,17 +566,81 @@ struct OutfitDetailView: View {
             }
         }
         .toolbar(.hidden, for: .tabBar)
-    };
+    }
 
     /// Sheets / covers that can re-fire `onAppear` without leaving the detail screen.
     private var isCoveringModalPresented: Bool {
         isOutfitHeroImagePickerPresented
             || isOutfitImageCropperPresented
             || isOutfitImageFullScreen
-            || isEditingOutfit
+            || canvasEditor.isItemsSheetPresented
             || showShareSelectionSheet
             || showShareFriendsSheet
             || attributesSheet != nil
+    }
+
+    private var wardrobeMembershipAlertMessage: String {
+        let count = canvasEditor.pendingMembershipAddCount
+        let rawName = wardrobeMembershipOnSave?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = rawName.isEmpty ? "this wardrobe" : rawName
+        if count == 1 {
+            return "1 canvas item isn’t in \(name). Add it and save?"
+        }
+        return "\(count) canvas items aren’t in \(name). Add them and save?"
+    }
+
+    private func beginInlineEditing() {
+        guard !isReadOnly else { return }
+        heroCarouselPage = 0
+        canvasEditor.beginEditing(outfit: outfit, wardrobeType: editWardrobeType)
+        isItemsSectionExpanded = !canvasEditor.outfitItems.isEmpty
+        withAnimation {
+            isEditingOutfit = true
+        }
+    }
+
+    private func exitInlineEditing(refreshHero: Bool) {
+        guard isEditingOutfit else {
+            canvasEditor.cancelEditing()
+            return
+        }
+        withAnimation {
+            isEditingOutfit = false
+        }
+        canvasEditor.cancelEditing()
+        if refreshHero {
+            refreshOutfitHeroImageCache()
+        }
+        let items = outfit.items as? Set<Item> ?? []
+        isItemsSectionExpanded = !items.isEmpty
+    }
+
+    private func saveInlineOutfitEdits() {
+        let outcome = canvasEditor.attemptSave(
+            outfit: outfit,
+            userId: authSession.userId?.uuidString,
+            wardrobeMembershipOnSave: wardrobeMembershipOnSave,
+            viewContext: viewContext
+        )
+        switch outcome {
+        case .saved:
+            exitInlineEditing(refreshHero: true)
+        case .failedCapture:
+            print("Failed to capture collage image for inline save")
+        case .duplicate, .needsMembershipConfirmation:
+            break
+        }
+    }
+
+    private func handleItemsSectionHeaderTap() {
+        if isEditingOutfit && orderedItems.isEmpty {
+            canvasEditor.openItemsSheet(wardrobeType: editWardrobeType)
+            return
+        }
+        guard !orderedItems.isEmpty else { return }
+        withAnimation {
+            isItemsSectionExpanded.toggle()
+        }
     }
 
     private var outfitHeroOptionsDialogTitle: String {
@@ -466,7 +652,7 @@ struct OutfitDetailView: View {
     private var outfitHeroOptionsDialogContent: some View {
         if heroCarouselPage == 0 {
             Button("Edit Outfit") {
-                isEditingOutfit = true
+                beginInlineEditing()
             }
             if currentOutfitHeroUIImage() != nil {
                 Button("Share Image") {
@@ -589,7 +775,20 @@ struct OutfitDetailView: View {
         )
     }
 
+    @ViewBuilder
     private var outfitDisplayArea: some View {
+        if isEditingOutfit {
+            OutfitInlineCanvasView(
+                editor: canvasEditor,
+                wardrobeType: editWardrobeType
+            )
+            .frame(width: screenWidth, height: screenWidth)
+        } else {
+            outfitDisplayAreaReadOnly
+        }
+    }
+
+    private var outfitDisplayAreaReadOnly: some View {
         let allowsHeroSwipe = !isReadOnly || cachedWornUIImage != nil
 
         return ZStack(alignment: .topTrailing) {
@@ -662,7 +861,7 @@ struct OutfitDetailView: View {
 
     private var collageEmptyPlaceholder: some View {
         Rectangle()
-            .fill(Color.gray.opacity(0.2))
+            .fill(Color(.secondarySystemBackground))
             .frame(width: screenWidth, height: screenWidth)
             .overlay {
                 VStack(spacing: 10) {
@@ -680,7 +879,7 @@ struct OutfitDetailView: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 guard !isReadOnly else { return }
-                isEditingOutfit = true
+                beginInlineEditing()
             }
     }
 
@@ -703,7 +902,7 @@ struct OutfitDetailView: View {
 
     private var wornEmptyPlaceholder: some View {
         Rectangle()
-            .fill(Color.gray.opacity(0.2))
+            .fill(Color(.secondarySystemBackground))
             .frame(width: screenWidth, height: screenWidth)
             .overlay {
                 VStack(spacing: 10) {
@@ -827,6 +1026,22 @@ struct OutfitDetailView: View {
         showShareSheet = true
     }
 
+    /// Promotes an OOTD items preview draft into a real closet outfit.
+    private func saveUnsavedDraftOutfit() {
+        guard isUnsavedDraft else { return }
+        outfit.isDraft = false
+        setUpdatedAt(outfit)
+        do {
+            try viewContext.save()
+            if let parent = viewContext.parent, parent.hasChanges {
+                try parent.save()
+            }
+            SyncService.shared.syncOutfitIfNeeded(outfit)
+        } catch {
+            print("Failed to save draft outfit: \(error.localizedDescription)")
+        }
+    }
+
     private func deleteOutfit() {
         softDelete(outfit)
         do {
@@ -842,7 +1057,9 @@ struct OutfitDetailView: View {
 
     @ViewBuilder
     private var featuredItemsContent: some View {
-        if orderedItems.isEmpty {
+        if isEditingOutfit {
+            editingFeaturedItemsContent
+        } else if orderedItems.isEmpty {
             EmptyView()
         } else if shouldSplitFeaturedItemsByWardrobeType {
             VStack(alignment: .leading, spacing: 4) {
@@ -857,6 +1074,26 @@ struct OutfitDetailView: View {
         }
     }
 
+    /// Edit mode: match Outfit Add — item tap focuses canvas; header + opens items sheet when empty.
+    @ViewBuilder
+    private var editingFeaturedItemsContent: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !orderedItems.isEmpty {
+                FeaturedItemsSubsectionRow(
+                    pairedItems: orderedItems,
+                    wishlistItems: orderedWishlistFeaturedItems,
+                    closetItems: orderedClosetFeaturedItems,
+                    showsWardrobeLabels: shouldSplitFeaturedItemsByWardrobeType,
+                    onSelectPairedItem: { selectItemOnCanvas($0) },
+                    onViewAll: {
+                        canvasEditor.openItemsSheet(wardrobeType: editWardrobeType)
+                    }
+                )
+            }
+        }
+        .listRowInsets(EdgeInsets(.zero))
+    }
+
     private func featuredItemsSubsectionHeader(_ title: String) -> some View {
         HStack {
             Text(title)
@@ -864,6 +1101,12 @@ struct OutfitDetailView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Spacer()
+        }
+    }
+
+    private func selectItemOnCanvas(_ item: Item) {
+        if let outfitItem = canvasEditor.outfitItems.first(where: { $0.item.objectID == item.objectID }) {
+            canvasEditor.selectItem(outfitItem)
         }
     }
 
@@ -890,9 +1133,7 @@ struct OutfitDetailView: View {
     }
 
     private var itemsSectionHeaderIconName: String {
-        if orderedItems.isEmpty {
-            return "plus"
-        }
+        if orderedItems.isEmpty { return "plus" }
         return isItemsSectionExpanded ? "minus" : "plus"
     }
 
@@ -1111,6 +1352,9 @@ struct OutfitDetailView: View {
         if let tags = outfit.tags as? Set<Tag>, !tags.isEmpty {
             available.insert(.tag)
         }
+        if let seasons = outfit.seasons as? Set<Season>, !seasons.isEmpty {
+            available.insert(.season)
+        }
         if let notes = outfit.notes, !notes.isEmpty {
             available.insert(.notes)
         }
@@ -1124,6 +1368,7 @@ struct OutfitDetailView: View {
 enum ShareableOutfitAttribute: String, CaseIterable, Identifiable {
     case name
     case category
+    case season
     case tag
     case notes
 
@@ -1133,6 +1378,7 @@ enum ShareableOutfitAttribute: String, CaseIterable, Identifiable {
         switch self {
         case .name: return "Name"
         case .category: return "Category"
+        case .season: return "Seasons"
         case .tag: return "Tags"
         case .notes: return "Notes"
         }
@@ -1176,6 +1422,9 @@ struct OutfitShareSelectionView: View {
         }
         if outfit.category != nil {
             available.insert(.category)
+        }
+        if let seasons = outfit.seasons as? Set<Season>, !seasons.isEmpty {
+            available.insert(.season)
         }
         if let tags = outfit.tags as? Set<Tag>, !tags.isEmpty {
             available.insert(.tag)
@@ -1365,6 +1614,11 @@ struct OutfitShareSelectionView: View {
 
         if attributes.contains(.category), let category = outfit.category?.name, !category.isEmpty {
             lines.append("Category: \(category)")
+        }
+
+        if attributes.contains(.season), let seasons = outfit.seasons as? Set<Season>, !seasons.isEmpty {
+            let seasonNames = seasons.compactMap { $0.name }.sorted().joined(separator: ", ")
+            lines.append("Seasons: \(seasonNames)")
         }
 
         if attributes.contains(.tag), let tags = outfit.tags as? Set<Tag>, !tags.isEmpty {

@@ -13,12 +13,13 @@ import CoreData
 import UIKit
 
 struct EventAddView: View {
-    @Environment(\.managedObjectContext) private var viewContext
+    @Environment(\.managedObjectContext) private var parentContext
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appCapabilities) private var appCapabilities
     @EnvironmentObject private var authSession: AuthSession
     @EnvironmentObject private var supabaseService: SupabaseService
     @EnvironmentObject private var locationDraft: EventLocationDraft
+    @EnvironmentObject private var itemsSelectionDraft: EventItemsSelectionDraft
 
     @FetchRequest(
         entity: UserProfile.entity(),
@@ -27,7 +28,17 @@ struct EventAddView: View {
     
     let eventToEdit: Event?
     @Binding var navigationPath: NavigationPath
-    
+
+    /// Child context so draft work is not visible/persisted on the calendar until Save.
+    @State private var childContext: NSManagedObjectContext?
+
+    /// Context for all event/wardrobe mutations while this screen is open.
+    private var context: NSManagedObjectContext {
+        childContext ?? parentContext
+    }
+
+    /// True after invite (or other) flow pushed the child draft into the store before Save.
+    @State private var didPersistDraftToStore = false 
     /// Account that owns new calendar rows (matches `Event.userId` filtering elsewhere).
     private var calendarAccountUserId: String? {
         authSession.userId?.uuidString
@@ -41,26 +52,39 @@ struct EventAddView: View {
     @State private var eventNotes = ""
     @State private var isAllDay = false
     @State private var eventVisibility: WardrobeVisibility = .private
-    
     @State private var tempEvent: Event?
     @State private var refreshToken = UUID() // Force view refresh when items change
     @State private var isWhoExpanded = false
     @State private var isWhatExpanded = true
     @State private var isWhenExpanded = true
     @State private var isWhereExpanded = false
-    @State private var isWardrobeExpanded = true
     @State private var activeFieldSheet: EventAddFieldSheet?
     @State private var heroSegment: SocialEngagementToolbarSegment = .tshirt
     /// Multi-day all-day: focused day in WARDROBE.
     @State private var wardrobeDayIndex = 0
     /// Grid = up to 4 at a glance; off = one large hero (current).
     @State private var isWardrobeGridLayout = false
+    @State private var wardrobeIntentMode: WardrobeIntentMode = .wearing
+    @State private var optionPendingFinalize: EventWardrobeOption?
+    @State private var showFinalizeOptionConfirm = false
+    @State private var optionPendingRemove: EventWardrobeOption?
+    @State private var showRemoveOptionConfirm = false
+    @State private var showRemoveWearingConfirm = false
+    @State private var showWornAddOptionsDialog = false
+    @State private var showWornImagePicker = false
+    @State private var wornImagePickerSource: UIImagePickerController.SourceType = .photoLibrary
+    @State private var wornPickerUIImage: UIImage? = nil
+    /// UI-only reaction stub until options sync + reaction backend ship.
+    @State private var localOptionReactions: [NSManagedObjectID: EventWardrobeOptionReactionKind] = [:]
+    @State private var reactionPickerOptionID: NSManagedObjectID? = nil
+    /// Deciding options default to 2×2 grid; `false` = one option at a time.
+    @State private var isDecidingOptionsGridLayout = true
+    @State private var decidingSingleOptionIndex = 0
     @State private var sessionCreatedDayOOTDObjectIDs: Set<NSManagedObjectID> = []
     @State private var originalDayWardrobeFingerprints: [TimeInterval: String] = [:]
     @State private var dayOOTDDiscardSnapshots: [DayOOTDDiscardSnapshot] = []
     
     @State private var showDiscardAlert = false
-    @State private var showSaveAsOutfitAlert = false
     @State private var showCopiedAddressToast = false
     @State private var dateTimeSheetDidCommit = false
     @State private var pendingDateRemapDecision: EventDateRemapDecision?
@@ -85,8 +109,15 @@ struct EventAddView: View {
     @State private var originalFullAddress: String? = nil
     @State private var originalItems: [Item] = []
     @State private var originalOutfits: [Outfit] = []
-    @State private var showParticipantsSheet = false
+    @State private var originalOptionsFingerprint = ""
+    /// Inserts/deletes present after initial edit-screen setup; ignored for discard detection.
+    @State private var baselineInsertedObjectIDs: Set<NSManagedObjectID> = []
+    @State private var baselineDeletedObjectIDs: Set<NSManagedObjectID> = []
     @State private var eventParticipants: [EventParticipantRecord] = []
+    @State private var wardrobeViewMode: EventWardrobeViewMode = .own
+    /// Group overview defaults to 2×2 people; `false` = one person at a time (like Deciding).
+    @State private var isGroupOverviewGridLayout = true
+    @State private var groupOverviewPersonIndex = 0
     
     // Computed property to get selected items array (preserves insertion order)
     /// Multi-day events (all-day or timed) use per-day linked OOTDs for wardrobe.
@@ -115,7 +146,7 @@ struct EventAddView: View {
                 parentEventId: parentId,
                 day: focusedTripDay,
                 userId: userId,
-                in: viewContext
+                in: context
             )
         }
         return tempEvent
@@ -131,6 +162,14 @@ struct EventAddView: View {
         guard let event = wardrobeSourceEvent,
               let outfitsSet = event.outfits as? Set<Outfit> else { return [] }
         return outfitsSet.sorted { ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast) }
+    }
+    
+    private var wearingThumbnails: [EventSelectedThumbnail] {
+        selectedOutfits.map { .outfit($0) } + selectedItems.map { .item($0) }
+    }
+
+    private var wearingHasWornImage: Bool {
+        wearingThumbnails.contains { $0.hasWornImage }
     }
     
 
@@ -159,6 +198,22 @@ struct EventAddView: View {
         eventParticipantGuestRecords.isEmpty
     }
 
+    private var showsGroupWardrobeSwitcher: Bool {
+        // TEMP: ungated for UX testing — restore cloud + accepted-guest gates before ship.
+        true
+    }
+
+    private var groupOverviewPeople: [EventGroupOverviewPerson] {
+        EventGroupWardrobeParticipants.overviewPeople(
+            from: eventParticipants,
+            hostFallback: currentUserAvatarProfile
+        )
+    }
+
+    private var ownDecidingOptionsForOverview: [EventWardrobeOption] {
+        filledDecidingOptions
+    }
+
     @ViewBuilder
     private var whoParticipantRows: some View {
         if let host = currentUserAvatarProfile {
@@ -180,30 +235,6 @@ struct EventAddView: View {
         }
     }
 
-    private var inviteParticipantsRow: some View {
-        Button {
-            showParticipantsSheet = true
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "person.badge.plus")
-                    .foregroundColor(.gray)
-                    .frame(width: 22)
-                Text("Invite")
-                    .foregroundColor(.primary)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .foregroundColor(.gray)
-                    .font(.caption)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .listRowInsets(attributeRowInsets)
-        .listRowSeparator(.hidden)
-        .accessibilityLabel("Invites")
-    }
-
     init(
         eventToEdit: Event? = nil,
         initialDate: Date = Date(),
@@ -212,16 +243,45 @@ struct EventAddView: View {
         self.eventToEdit = eventToEdit
         self._navigationPath = navigationPath
         if let event = eventToEdit {
-            _startDate = State(initialValue: event.startDate ?? initialDate)
-            _endDate = State(initialValue: event.endDate ?? initialDate.addingTimeInterval(3600))
-            _wardrobeAlignedStart = State(initialValue: event.startDate ?? initialDate)
-            _wardrobeAlignedEnd = State(initialValue: event.endDate ?? initialDate.addingTimeInterval(3600))
+            let start = event.startDate ?? initialDate
+            let end = event.endDate ?? Self.defaultNewEventEnd(from: start)
+            _startDate = State(initialValue: start)
+            _endDate = State(initialValue: end)
+            _wardrobeAlignedStart = State(initialValue: start)
+            _wardrobeAlignedEnd = State(initialValue: end)
         } else {
-            _startDate = State(initialValue: initialDate)
-            _endDate = State(initialValue: initialDate.addingTimeInterval(3600))
-            _wardrobeAlignedStart = State(initialValue: initialDate)
-            _wardrobeAlignedEnd = State(initialValue: initialDate.addingTimeInterval(3600))
+            let range = Self.defaultNewEventDateRange(from: initialDate)
+            _startDate = State(initialValue: range.start)
+            _endDate = State(initialValue: range.end)
+            _wardrobeAlignedStart = State(initialValue: range.start)
+            _wardrobeAlignedEnd = State(initialValue: range.end)
         }
+    }
+
+    /// New events stay on one calendar day so the trip day switcher does not appear by default.
+    private static func defaultNewEventDateRange(from initialDate: Date) -> (start: Date, end: Date) {
+        let calendar = Calendar.current
+        let dayStart = calendar.startOfDay(for: initialDate)
+        let isDateOnly = calendar.isDate(initialDate, equalTo: dayStart, toGranularity: .minute)
+
+        // Calendar day taps are midnight — use a daytime window. Live `Date()` keeps the clock time.
+        let start: Date = {
+            if isDateOnly {
+                return calendar.date(bySettingHour: 9, minute: 0, second: 0, of: dayStart) ?? dayStart
+            }
+            return initialDate
+        }()
+        return (start, defaultNewEventEnd(from: start))
+    }
+
+    private static func defaultNewEventEnd(from start: Date) -> Date {
+        let calendar = Calendar.current
+        let proposed = calendar.date(byAdding: .hour, value: 1, to: start) ?? start
+        if calendar.isDate(start, inSameDayAs: proposed) {
+            return proposed
+        }
+        // Near midnight: keep the event on the start day instead of spanning into tomorrow.
+        return calendar.date(bySettingHour: 23, minute: 59, second: 0, of: start) ?? start
     }
     
     var body: some View {
@@ -235,9 +295,39 @@ struct EventAddView: View {
     private var createEventForm: some View {
         List {
             Section {
-                if isWardrobeExpanded {
+                EventWardrobeSectionTitleRow(
+                    showsGroupSwitcher: showsGroupWardrobeSwitcher,
+                    viewMode: $wardrobeViewMode
+                )
+                .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 4, trailing: 16))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color(.systemBackground))
+
+                if wardrobeViewMode == .groupOverview, showsGroupWardrobeSwitcher {
+                    EventGroupWardrobeOverviewGrid(
+                        people: groupOverviewPeople,
+                        currentUserId: authSession.userId,
+                        ownWearingThumbnails: wearingThumbnails,
+                        ownDecidingOptions: ownDecidingOptionsForOverview,
+                        isGridLayout: $isGroupOverviewGridLayout,
+                        selectedPersonIndex: $groupOverviewPersonIndex,
+                        prefersWornImage: heroSegment == .worn,
+                        localOptionReactions: $localOptionReactions,
+                        reactionPickerOptionID: $reactionPickerOptionID
+                    )
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    groupOverviewEngagementRow
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                } else {
                     if usesPerDayWardrobe {
                         wardrobeDaySwitcherRow
+                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
+                            .listRowSeparator(.hidden)
+                    }
+                    if showsWardrobeIntentPicker {
+                        wardrobeIntentPickerRow
                             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
                             .listRowSeparator(.hidden)
                     }
@@ -248,16 +338,24 @@ struct EventAddView: View {
                         .listRowInsets(EdgeInsets())
                         .listRowSeparator(.hidden)
                 }
-            } header: {
-                sectionHeader("WARDROBE", isExpanded: $isWardrobeExpanded)
             }
             .listSectionSpacing(0)
+            .onChange(of: showsGroupWardrobeSwitcher) { _, canShow in
+                if !canShow { wardrobeViewMode = .own }
+            }
+            .onChange(of: wardrobeViewMode) { _, mode in
+                if mode == .groupOverview {
+                    isGroupOverviewGridLayout = true
+                    groupOverviewPersonIndex = 0
+                    heroSegment = .tshirt
+                }
+            }
 
             if appCapabilities.enablesCloudSync {
                 Section {
                     if isWhoExpanded {
                         privacyRow
-                        inviteParticipantsRow
+                        // Invites deferred on Add (child-context draft); use Event Detail.
                         whoParticipantRows
                     }
                 } header: {
@@ -298,7 +396,7 @@ struct EventAddView: View {
             Section {
                 if isWhenExpanded {
                     chevronFieldRow(
-                        label: "Date & Time",
+                        label: "Date",
                         value: dateTimeRowValue,
                         caption: isAllDay ? "All-day" : nil,
                         allowsMultiline: !isAllDay,
@@ -345,15 +443,24 @@ struct EventAddView: View {
             .navigationBarTitleDisplayMode(.inline)
             .navigationBarBackButtonHidden(true)
             .onAppear {
+                ensureChildContext()
+                itemsSelectionDraft.eventAddEditingContext = context
                 guard !didCaptureOriginals else { return }
                 if let event = eventToEdit {
                     loadEventForEditing(event)
-                    tempEvent = event // Use existing event when editing
+                    tempEvent = (try? context.existingObject(with: event.objectID)) as? Event
                 }
                 // Don't create temp event here - only create when needed (navigation or save)
+                if let source = wardrobeSourceEvent,
+                   EventWardrobeOptions.hasActiveOptions(on: source) {
+                    wardrobeIntentMode = .deciding
+                    ensureDecidingMode()
+                }
                 captureOriginals()
+                captureEditingBaseline()
                 didCaptureOriginals = true
             }
+            .environment(\.managedObjectContext, context)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button(action: attemptCancel) {
@@ -377,25 +484,75 @@ struct EventAddView: View {
             } message: {
                 Text("You have unsaved edits. Going back will discard them.")
             }
-            .alert("Save Wardrobe", isPresented: $showSaveAsOutfitAlert) {
-                Button("Save as Items") {
-                    commitSaveEvent(saveMultipleAsOutfit: false)
+            .alert(finalizeOptionAlertTitle, isPresented: $showFinalizeOptionConfirm) {
+                Button("Cancel", role: .cancel) {
+                    optionPendingFinalize = nil
                 }
-                Button("Save as Outfit") {
-                    commitSaveEvent(saveMultipleAsOutfit: true)
+                Button("Wear") {
+                    if let option = optionPendingFinalize {
+                        finalizeWardrobeOption(option)
+                    }
+                    optionPendingFinalize = nil
                 }
             } message: {
-                Text("You selected multiple items. Save them as individual items on this event, or combine them into an outfit in your closet.")
+                Text("Save this option to wear for this event. Other options will be cleared.")
             }
-            .sheet(isPresented: $showParticipantsSheet) {
-                EventParticipantsSheet(
-                    hostProfile: currentUserAvatarProfile,
-                    eventName: eventName,
-                    participants: $eventParticipants,
-                    onEnsureEventSaved: ensureEventSavedForInvite
+            .alert("Remove option?", isPresented: $showRemoveOptionConfirm) {
+                Button("Cancel", role: .cancel) {
+                    optionPendingRemove = nil
+                }
+                Button("Remove", role: .destructive) {
+                    if let option = optionPendingRemove {
+                        removeWardrobeOption(option)
+                    }
+                    optionPendingRemove = nil
+                }
+            } message: {
+                Text("Remaining options will shift to fill this spot.")
+            }
+            .alert("Remove wardrobe?", isPresented: $showRemoveWearingConfirm) {
+                Button("Cancel", role: .cancel) {}
+                Button("Remove", role: .destructive) {
+                    clearWearingWardrobe()
+                }
+            } message: {
+                Text(
+                    usesPerDayWardrobe
+                        ? "Clear the items and outfits for this day."
+                        : "Clear the items and outfits for this event."
                 )
             }
-
+            .confirmationDialog(
+                "Add Worn Photo",
+                isPresented: $showWornAddOptionsDialog,
+                titleVisibility: .visible
+            ) {
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    Button("Take Photo") {
+                        wornImagePickerSource = .camera
+                        showWornImagePicker = true
+                    }
+                }
+                Button("Choose from Library") {
+                    wornImagePickerSource = .photoLibrary
+                    showWornImagePicker = true
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .sheet(isPresented: $showWornImagePicker) {
+                ImagePicker(
+                    image: $wornPickerUIImage,
+                    sourceType: $wornImagePickerSource,
+                    allowsEditing: true,
+                    completionHandler: { image in
+                        if let image {
+                            saveWornImageToWearingOutfit(image)
+                        }
+                        showWornImagePicker = false
+                        wornPickerUIImage = nil
+                    }
+                )
+            }
             .sheet(item: $activeFieldSheet, onDismiss: {
                 handleDateRangeEditDismissIfNeeded()
             }) { sheet in
@@ -451,6 +608,51 @@ struct EventAddView: View {
         !selectedItems.isEmpty || !selectedOutfits.isEmpty
     }
 
+    private var wardrobeOptions: [EventWardrobeOption] {
+        guard let event = wardrobeSourceEvent else { return [] }
+        return EventWardrobeOptions.activeOptions(for: event)
+    }
+
+    /// Hide Wearing/Deciding while the multi-day at-a-glance trip grid is showing.
+    private var showsWardrobeIntentPicker: Bool {
+        !(usesPerDayWardrobe && isWardrobeGridLayout)
+    }
+
+    /// Fixed 2×2 slots for Deciding (no paging).
+    private var decidingOptionSlots: [EventWardrobeOption?] {
+        var slots: [EventWardrobeOption?] = []
+        for index in 0..<EventWardrobeOptions.pageSize {
+            if index < wardrobeOptions.count {
+                slots.append(wardrobeOptions[index])
+                                        } else {
+                slots.append(nil)
+            }
+        }
+        return slots
+    }
+
+    private var wardrobeIntentPickerRow: some View {
+        Picker("Wardrobe mode", selection: $wardrobeIntentMode) {
+            ForEach(WardrobeIntentMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+        .onChange(of: wardrobeIntentMode) { _, mode in
+            reactionPickerOptionID = nil
+            optionPendingFinalize = nil
+            if mode == .deciding {
+                isWardrobeGridLayout = false
+                isDecidingOptionsGridLayout = true
+                decidingSingleOptionIndex = 0
+                ensureDecidingMode()
+            } else {
+                isWardrobeGridLayout = false
+            }
+        }
+        .accessibilityLabel("Wardrobe mode")
+    }
+
     private var itemsHeroRow: some View {
         Color(.systemBackground)
             .aspectRatio(1, contentMode: .fit)
@@ -467,9 +669,15 @@ struct EventAddView: View {
             if isWardrobeGridLayout {
                 return "Trip day outfits at a glance"
             }
-            return hasSelection ? "Edit outfit for selected day" : "Add outfit for selected day"
+            if wardrobeIntentMode == .deciding {
+                return "Wardrobe options for selected day"
+            }
+            return hasSelection ? "Edit outfit for selected day" : "Tap to add an outfit or items from your closet"
         }
-        return hasSelection ? "Edit items and outfits" : "Add items and outfits"
+        if wardrobeIntentMode == .deciding {
+            return "Wardrobe options"
+        }
+        return hasSelection ? "Edit items and outfits" : "Tap to add an outfit or items from your closet"
     }
 
     @ViewBuilder
@@ -478,65 +686,301 @@ struct EventAddView: View {
             tripDayGridOverlay
         } else if !usesPerDayWardrobe && isWardrobeGridLayout {
             selectionGridOverlay
-        } else if heroDisabledSegments.contains(.worn) {
-            // No swipe while worn is disabled (empty wardrobe).
-            itemsHeroPage
-                                        } else {
-            TabView(selection: $heroSegment) {
-                itemsHeroPage
-                    .tag(SocialEngagementToolbarSegment.tshirt)
-                wornHeroPage
-                    .tag(SocialEngagementToolbarSegment.worn)
+        } else if wardrobeIntentMode == .deciding {
+            ZStack {
+                optionsGridOverlay
+                    .opacity(isDecidingOptionsGridLayout ? 1 : 0)
+                    .allowsHitTesting(isDecidingOptionsGridLayout)
+                optionsSingleOverlay
+                    .opacity(isDecidingOptionsGridLayout ? 0 : 1)
+                    .allowsHitTesting(!isDecidingOptionsGridLayout)
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
+        } else {
+            // Wearing matches deciding: same mosaic, worn via prefersWornImage (no separate add-photo page).
+            itemsHeroPage
         }
     }
 
     private var itemsHeroPage: some View {
+        ZStack {
         Group {
-            if hasSelection {
-                EventSelectedItemsDisplayArea(
-                    thumbnails: selectedOutfits.map { .outfit($0) }
-                        + selectedItems.map { .item($0) },
-                    fillsEdgeToEdge: true
-                )
+                if hasSelection {
+                    if heroSegment == .worn, !wearingHasWornImage, outfitNeedingWornImage != nil {
+                        EventWearingWornAddPlaceholder {
+                            showWornAddOptionsDialog = true
+                        }
             } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "plus")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                    Text(usesPerDayWardrobe ? "Tap to add outfit for this day" : "Tap to add items or outfits")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                        EventSelectedItemsDisplayArea(
+                            thumbnails: wearingThumbnails,
+                            fillsEdgeToEdge: true,
+                            prefersWornImage: heroSegment == .worn
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture { openItemsSelection() }
+                    }
+            } else {
+                    Rectangle()
+                        .fill(Color(.secondarySystemBackground))
+                        .overlay {
+                            VStack(spacing: 10) {
+                                Image(systemName: "plus")
+                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 28, weight: .medium))
+                                Text("Tap to add an outfit or items from your closet")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { openItemsSelection() }
                 }
-                .padding(.horizontal)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if hasSelection {
+                VStack {
+                    HStack {
+                        Spacer(minLength: 0)
+                        EventWardrobeOptionRemoveButton(accessibilityLabel: "Remove wardrobe") {
+                            showRemoveWearingConfirm = true
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
-        .onTapGesture { openItemsSelection() }
     }
 
-    private var wornHeroPage: some View {
-        Group {
-            if let wornImage = firstWornHeroImage {
-                Image(uiImage: wornImage)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "person.crop.square.badge.camera")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                    Text("No worn photo")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
+    /// First selected outfit that still needs a worn photo.
+    private var outfitNeedingWornImage: Outfit? {
+        selectedOutfits.first { !$0.hasWornImageData }
+    }
+
+    private var canAddWornToSelectedOutfit: Bool {
+        outfitNeedingWornImage != nil
+    }
+
+    private func saveWornImageToWearingOutfit(_ image: UIImage) {
+        guard let outfit = outfitNeedingWornImage,
+              let data = image.processForStorage() else { return }
+        outfit.wornImage = data
+        setUpdatedAt(outfit)
+        do {
+            try context.save()
+            if outfit.isDraft != true {
+                SyncService.shared.syncOutfitWornUploadIfNeeded(outfit)
+            }
+            heroSegment = .worn
+            refreshToken = UUID()
+        } catch {
+            print("Failed to save worn outfit image from event wearing: \(error.localizedDescription)")
+        }
+    }
+
+    private var optionsGridOverlay: some View {
+        let cells = decidingOptionSlots
+        return VStack(spacing: 1) {
+            HStack(spacing: 1) {
+                optionGridCell(cells[0], slotOffset: 0)
+                optionGridCell(cells[1], slotOffset: 1)
+            }
+            HStack(spacing: 1) {
+                optionGridCell(cells[2], slotOffset: 2)
+                optionGridCell(cells[3], slotOffset: 3)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
+        .background(Color(.systemBackground))
+    }
+
+    private var optionsSingleOverlay: some View {
+        let options = filledDecidingOptions
+        return Group {
+            if options.isEmpty {
+                optionsGridOverlay
+                                        } else {
+                TabView(selection: $decidingSingleOptionIndex) {
+                    ForEach(Array(options.enumerated()), id: \.element.objectID) { index, option in
+                        optionSinglePage(option)
+                            .tag(index)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(.systemBackground))
+                .onAppear { clampDecidingSingleOptionIndex() }
+                .onChange(of: options.count) { _, _ in
+                    clampDecidingSingleOptionIndex()
+                }
+                .onChange(of: decidingSingleOptionIndex) { _, _ in
+                    reactionPickerOptionID = nil
+                    if heroSegment == .worn, !currentDecidingOptionHasWornImage {
+                        heroSegment = .tshirt
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func optionSinglePage(_ option: EventWardrobeOption) -> some View {
+        let letter = EventWardrobeOptions.optionLetter(for: option, among: wardrobeOptions)
+        let isFinalizeCandidate = optionPendingFinalize?.objectID == option.objectID
+        ZStack {
+            Button {
+                reactionPickerOptionID = nil
+                openOptionItemsSelection(option)
+            } label: {
+                ZStack {
+                    Color(.systemBackground)
+                    EventSelectedItemsDisplayArea(
+                        thumbnails: EventWardrobeOptions.thumbnails(for: option),
+                        fillsEdgeToEdge: true,
+                        prefersWornImage: heroSegment == .worn
+                    )
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay {
+                    if isFinalizeCandidate {
+                        Rectangle()
+                            .strokeBorder(Color.cayenne, lineWidth: 3)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            VStack {
+                HStack {
+                    EventWardrobeOptionLetterBadge(
+                        letter: letter,
+                        isSelected: isFinalizeCandidate,
+                        action: {
+                            reactionPickerOptionID = nil
+                            promptWearOption(option)
+                        }
+                    )
+                    Spacer(minLength: 0)
+                    EventWardrobeOptionRemoveButton {
+                        reactionPickerOptionID = nil
+                        optionPendingRemove = option
+                        showRemoveOptionConfirm = true
+                    }
+                }
+                Spacer(minLength: 0)
+                HStack(alignment: .bottom) {
+                    Spacer(minLength: 0)
+                    EventWardrobeOptionReactionControl(
+                        selected: localOptionReactions[option.objectID],
+                        isExpanded: reactionPickerOptionID == option.objectID,
+                        onToggleExpanded: {
+                            if reactionPickerOptionID == option.objectID {
+                                reactionPickerOptionID = nil
+                                        } else {
+                                reactionPickerOptionID = option.objectID
+                            }
+                        },
+                        onSelect: { kind in
+                            if let kind {
+                                localOptionReactions[option.objectID] = kind
+                            } else {
+                                localOptionReactions.removeValue(forKey: option.objectID)
+                            }
+                            reactionPickerOptionID = nil
+                        }
+                    )
+                }
+            }
+        }
+        .accessibilityLabel("Option \(letter)")
+    }
+
+    @ViewBuilder
+    private func optionGridCell(_ option: EventWardrobeOption?, slotOffset: Int) -> some View {
+        let hasContent = option.map { EventWardrobeOptions.hasWardrobeContent($0) } ?? false
+        let letter = EventWardrobeOptions.optionLetter(sortOrder: Int16(slotOffset))
+        let isFinalizeCandidate =
+            option != nil
+            && optionPendingFinalize?.objectID == option?.objectID
+        ZStack {
+            Button {
+                reactionPickerOptionID = nil
+                handleOptionSlotTap(option: option, absoluteIndex: slotOffset)
+            } label: {
+                ZStack {
+                    Color(.secondarySystemBackground)
+                    if let option, hasContent {
+                        Color(.systemBackground)
+                        EventSelectedItemsDisplayArea(
+                            thumbnails: EventWardrobeOptions.thumbnails(for: option),
+                            fillsEdgeToEdge: true,
+                            prefersWornImage: heroSegment == .worn
+                        )
+                    } else {
+                        Image(systemName: "plus")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    if isFinalizeCandidate {
+                        Rectangle()
+                            .strokeBorder(Color.cayenne, lineWidth: 3)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            VStack {
+                HStack {
+                    EventWardrobeOptionLetterBadge(
+                        letter: letter,
+                        isSelected: isFinalizeCandidate,
+                        action: hasContent
+                            ? {
+                                reactionPickerOptionID = nil
+                                if let option { promptWearOption(option) }
+                            }
+                            : nil
+                    )
+                    Spacer(minLength: 0)
+                    if hasContent, let option {
+                        EventWardrobeOptionRemoveButton {
+                            reactionPickerOptionID = nil
+                            optionPendingRemove = option
+                            showRemoveOptionConfirm = true
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+                if hasContent, let option {
+                    HStack(alignment: .bottom) {
+                        Spacer(minLength: 0)
+                        EventWardrobeOptionReactionControl(
+                            selected: localOptionReactions[option.objectID],
+                            isExpanded: reactionPickerOptionID == option.objectID,
+                            onToggleExpanded: {
+                                if reactionPickerOptionID == option.objectID {
+                                    reactionPickerOptionID = nil
+                                        } else {
+                                    reactionPickerOptionID = option.objectID
+                                }
+                            },
+                            onSelect: { kind in
+                                if let kind {
+                                    localOptionReactions[option.objectID] = kind
+                                } else {
+                                    localOptionReactions.removeValue(forKey: option.objectID)
+                                }
+                                reactionPickerOptionID = nil
+                            }
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /// 2×2 of trip days (page of 4) for at-a-glance OOTD coverage.
@@ -594,8 +1038,8 @@ struct EventAddView: View {
                 }
             }
             .aspectRatio(1, contentMode: .fit)
-        }
-        .buttonStyle(.plain)
+                    }
+                    .buttonStyle(.plain)
         // Prefer hit-testing over `.disabled` so filled day cells never inherit a greyed look.
         .allowsHitTesting(isActive)
     }
@@ -620,6 +1064,17 @@ struct EventAddView: View {
                 selectionGridCell(padded[3])
             }
             }
+            if !thumbs.isEmpty {
+                VStack {
+                    HStack {
+                        Spacer(minLength: 0)
+                        EventWardrobeOptionRemoveButton(accessibilityLabel: "Remove wardrobe") {
+                            showRemoveWearingConfirm = true
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
         }
     }
 
@@ -628,7 +1083,11 @@ struct EventAddView: View {
         ZStack {
             if let thumb {
                 Color(.systemBackground)
-                EventSelectedItemsDisplayArea(thumbnails: [thumb], fillsEdgeToEdge: true)
+                EventSelectedItemsDisplayArea(
+                    thumbnails: [thumb],
+                    fillsEdgeToEdge: true,
+                    prefersWornImage: heroSegment == .worn
+                )
             } else if !hasSelection {
                 Color(.secondarySystemBackground)
                 Image(systemName: "plus")
@@ -672,7 +1131,7 @@ struct EventAddView: View {
                 }
             }
 
-            Spacer(minLength: 8)
+                        Spacer(minLength: 8)
 
             VStack(spacing: 2) {
                 Text(wardrobeSwitcherTitle)
@@ -758,20 +1217,150 @@ struct EventAddView: View {
             parentEventId: parentId,
             day: day,
             userId: userId,
-            in: viewContext
+            in: context
         )
     }
 
-    private var heroEngagementRow: some View {
-        SocialEngagementActionsRow(
+    private var filledDecidingOptions: [EventWardrobeOption] {
+        wardrobeOptions.filter { EventWardrobeOptions.hasWardrobeContent($0) }
+    }
+
+    private var currentDecidingOption: EventWardrobeOption? {
+        guard filledDecidingOptions.indices.contains(decidingSingleOptionIndex) else { return nil }
+        return filledDecidingOptions[decidingSingleOptionIndex]
+    }
+
+    private var currentDecidingOptionHasWornImage: Bool {
+        guard let option = currentDecidingOption else { return false }
+        return EventWardrobeOptions.thumbnails(for: option).contains { $0.hasWornImage }
+    }
+
+    private var anyDecidingOptionHasWornImage: Bool {
+        filledDecidingOptions.contains { option in
+            EventWardrobeOptions.thumbnails(for: option).contains { $0.hasWornImage }
+        }
+    }
+
+    private func clampDecidingSingleOptionIndex() {
+        let count = filledDecidingOptions.count
+        if count == 0 {
+            decidingSingleOptionIndex = 0
+            if !isDecidingOptionsGridLayout {
+                isDecidingOptionsGridLayout = true
+            }
+            return
+        }
+        if decidingSingleOptionIndex >= count {
+            decidingSingleOptionIndex = count - 1
+        }
+    }
+
+    private var groupOverviewEngagementRow: some View {
+        let people = groupOverviewPeople
+        let showSingleChrome = !isGroupOverviewGridLayout
+        return SocialEngagementActionsRow(
             segmentSelection: $heroSegment,
             showsLikeButton: false,
             showsCalendarButton: false,
             showsShareButton: false,
             showsWornSegment: true,
+            showsSegmentPicker: true,
+            segmentPickerVisible: !isGroupOverviewGridLayout || anyGroupOverviewPersonHasWornImage,
+            disabledSegments: groupOverviewDisabledSegments,
+            isGridLayout: $isGroupOverviewGridLayout,
+            isGridLayoutEnabled: !people.isEmpty,
+            pageIndicatorCount: max(people.count, 0),
+            pageIndicatorSelection: $groupOverviewPersonIndex,
+            pageIndicatorsVisible: showSingleChrome && people.count > 1
+        )
+        .onChange(of: isGroupOverviewGridLayout) { _, isGrid in
+            reactionPickerOptionID = nil
+            heroSegment = .tshirt
+            if !isGrid {
+                clampGroupOverviewPersonIndex()
+            }
+        }
+        .onChange(of: anyGroupOverviewPersonHasWornImage) { _, hasWorn in
+            if !hasWorn, heroSegment == .worn {
+                heroSegment = .tshirt
+            }
+        }
+        .onChange(of: groupOverviewPersonIndex) { _, _ in
+            reactionPickerOptionID = nil
+            if heroSegment == .worn, !currentGroupOverviewPersonHasWornImage {
+                heroSegment = .tshirt
+            }
+        }
+    }
+
+    private func clampGroupOverviewPersonIndex() {
+        let count = groupOverviewPeople.count
+        if count == 0 {
+            groupOverviewPersonIndex = 0
+            if !isGroupOverviewGridLayout {
+                isGroupOverviewGridLayout = true
+            }
+            return
+        }
+        if groupOverviewPersonIndex >= count {
+            groupOverviewPersonIndex = count - 1
+        }
+        if groupOverviewPersonIndex < 0 {
+            groupOverviewPersonIndex = 0
+        }
+    }
+
+    /// Own look only until co-guest wardrobe RPC ships. Pending invitees have no look.
+    private func groupOverviewPersonHasWornImage(_ person: EventGroupOverviewPerson) -> Bool {
+        guard !person.isPending, person.userId == authSession.userId else { return false }
+        if !wearingThumbnails.isEmpty {
+            return wearingHasWornImage
+        }
+        if !ownDecidingOptionsForOverview.isEmpty {
+            return anyDecidingOptionHasWornImage
+        }
+        return false
+    }
+
+    private var anyGroupOverviewPersonHasWornImage: Bool {
+        groupOverviewPeople.contains { groupOverviewPersonHasWornImage($0) }
+    }
+
+    private var currentGroupOverviewPersonHasWornImage: Bool {
+        let people = groupOverviewPeople
+        guard people.indices.contains(groupOverviewPersonIndex) else { return false }
+        return groupOverviewPersonHasWornImage(people[groupOverviewPersonIndex])
+    }
+
+    private var groupOverviewDisabledSegments: Set<SocialEngagementToolbarSegment> {
+        if isGroupOverviewGridLayout {
+            return anyGroupOverviewPersonHasWornImage ? [] : [.worn]
+        }
+        return currentGroupOverviewPersonHasWornImage ? [] : [.worn]
+    }
+
+    private var heroEngagementRow: some View {
+        let isDeciding = wardrobeIntentMode == .deciding
+        let showDecidingSingleChrome = isDeciding && !isDecidingOptionsGridLayout
+        let wearingSelectionGrid = !isDeciding && isWardrobeGridLayout && !usesPerDayWardrobe
+        return SocialEngagementActionsRow(
+            segmentSelection: $heroSegment,
+            showsLikeButton: false,
+            showsCalendarButton: false,
+            showsShareButton: false,
+            showsWornSegment: true,
+            showsSegmentPicker: true,
+            segmentPickerVisible: isDeciding
+                ? (!isDecidingOptionsGridLayout || anyDecidingOptionHasWornImage)
+                : (!wearingSelectionGrid || wearingHasWornImage || canAddWornToSelectedOutfit),
             disabledSegments: heroDisabledSegments,
-            isGridLayout: $isWardrobeGridLayout,
-            isGridLayoutEnabled: usesPerDayWardrobe
+            isGridLayout: isDeciding ? $isDecidingOptionsGridLayout : $isWardrobeGridLayout,
+            isGridLayoutEnabled: isDeciding
+                ? !filledDecidingOptions.isEmpty
+                : false,
+            pageIndicatorCount: isDeciding ? max(filledDecidingOptions.count, 0) : 0,
+            pageIndicatorSelection: isDeciding ? $decidingSingleOptionIndex : nil,
+            pageIndicatorsVisible: showDecidingSingleChrome && filledDecidingOptions.count > 1
         )
         .onChange(of: hasSelection) { _, hasItemsOrOutfits in
             if !hasItemsOrOutfits, heroSegment == .worn {
@@ -785,6 +1374,32 @@ struct EventAddView: View {
                     heroSegment = .tshirt
                 }
             }
+        }
+        .onChange(of: isDecidingOptionsGridLayout) { _, isGrid in
+            reactionPickerOptionID = nil
+            if isGrid {
+                heroSegment = .tshirt
+                    } else {
+                clampDecidingSingleOptionIndex()
+                heroSegment = .tshirt
+            }
+        }
+        .onChange(of: anyDecidingOptionHasWornImage) { _, hasWorn in
+            if !hasWorn, heroSegment == .worn, wardrobeIntentMode == .deciding {
+                heroSegment = .tshirt
+            }
+        }
+        .onChange(of: wearingHasWornImage) { _, hasWorn in
+            // Keep worn selected when empty so user can add a worn photo to an outfit.
+            if !hasWorn, heroSegment == .worn, wardrobeIntentMode == .wearing, !canAddWornToSelectedOutfit {
+                heroSegment = .tshirt
+            }
+        }
+        .onChange(of: wardrobeDayIndex) { _, _ in
+            if wardrobeIntentMode == .deciding {
+                ensureDecidingMode()
+            }
+                                refreshToken = UUID()
         }
         .onChange(of: startDate) { _, _ in
             clampWardrobeDayIndex()
@@ -806,11 +1421,19 @@ struct EventAddView: View {
         }
     }
 
-    /// Worn stays visible in grid at-a-glance but cannot be selected; also disabled until wardrobe has content.
+    /// Worn enabled when the current wardrobe has worn photos, or wearing can add worn to an outfit.
+    /// Trip-day at-a-glance grid keeps worn disabled.
     private var heroDisabledSegments: Set<SocialEngagementToolbarSegment> {
-        if isWardrobeGridLayout { return [.worn] }
+        if wardrobeIntentMode == .deciding {
+            if isDecidingOptionsGridLayout {
+                return anyDecidingOptionHasWornImage ? [] : [.worn]
+            }
+            return currentDecidingOptionHasWornImage ? [] : [.worn]
+        }
+        if usesPerDayWardrobe && isWardrobeGridLayout { return [.worn] }
         if !hasSelection { return [.worn] }
-        return []
+        if wearingHasWornImage || canAddWornToSelectedOutfit { return [] }
+        return [.worn]
     }
 
     private func clampWardrobeDayIndex() {
@@ -892,7 +1515,7 @@ struct EventAddView: View {
         let hasDayContent = EventTripDayWardrobe.hasAnyDayWardrobeContent(
             forParent: parent,
             userId: userId,
-            in: viewContext
+            in: context
         )
         let hasParentContent = EventTripDayWardrobe.hasWardrobeContent(parent)
 
@@ -901,7 +1524,7 @@ struct EventAddView: View {
                 parent: parent,
                 fromDays: oldDays,
                 userId: userId,
-                in: viewContext
+                in: context
             )
             updateWardrobeAlignment(toStart: startDate, end: endDate)
             return
@@ -913,8 +1536,8 @@ struct EventAddView: View {
                     parent: parent,
                     firstDay: firstDay,
                     userId: userId,
-                    in: viewContext
-                ), viewContext.insertedObjects.contains(dayEvent) {
+                    in: context
+                ), context.insertedObjects.contains(dayEvent) {
                     sessionCreatedDayOOTDObjectIDs.insert(dayEvent.objectID)
                 }
             }
@@ -930,7 +1553,7 @@ struct EventAddView: View {
                         fromDays: oldDays,
                         toDays: newDays,
                         userId: userId,
-                        in: viewContext
+                        in: context
                     )
                 }
                 // .keepDates (or missing): leave day OOTDs on absolute dates; prune on save.
@@ -945,7 +1568,7 @@ struct EventAddView: View {
                     fromDays: oldDays,
                     toDays: newDays,
                     userId: userId,
-                    in: viewContext
+                    in: context
                 )
                 updateWardrobeAlignment(toStart: startDate, end: endDate)
                 return
@@ -956,7 +1579,7 @@ struct EventAddView: View {
                     forParent: parent,
                     keepingDays: newDays,
                     userId: userId,
-                    in: viewContext
+                    in: context
                 )
             }
             updateWardrobeAlignment(toStart: startDate, end: endDate)
@@ -972,15 +1595,6 @@ struct EventAddView: View {
         wardrobeAlignedEnd = end
         clampWardrobeDayIndex()
         refreshToken = UUID()
-    }
-
-    private var firstWornHeroImage: UIImage? {
-        for outfit in selectedOutfits {
-            if let data = outfit.wornImage, let image = UIImage(data: data) {
-                return image
-            }
-        }
-        return nil
     }
 
     private var privacyRow: some View {
@@ -1021,7 +1635,7 @@ struct EventAddView: View {
             Text(title)
                 .fontWeight(.semibold)
                             .foregroundColor(.gray)
-            Spacer()
+                    Spacer()
             Image(systemName: isExpanded.wrappedValue ? "minus" : "plus")
                 .foregroundColor(.gray)
                 .font(.caption)
@@ -1064,12 +1678,21 @@ struct EventAddView: View {
     private var dateTimeRowValue: String {
         let dateFormatter = DateFormatter()
         dateFormatter.dateFormat = "EEE, MMM d"
+        let calendar = Calendar.current
         if isAllDay {
             let startText = dateFormatter.string(from: startDate)
-            if Calendar.current.isDate(startDate, inSameDayAs: endDate) {
+            if calendar.isDate(startDate, inSameDayAs: endDate) {
                 return startText
             }
             return "\(startText) – \(dateFormatter.string(from: endDate))"
+        }
+        if calendar.isDate(startDate, inSameDayAs: endDate) {
+            let samePeriod =
+                (calendar.component(.hour, from: startDate) < 12)
+                == (calendar.component(.hour, from: endDate) < 12)
+            let startTime = compactEventTime(startDate, includePeriod: !samePeriod)
+            let endTime = compactEventTime(endDate, includePeriod: true)
+            return "\(dateFormatter.string(from: startDate)) · \(startTime) - \(endTime)"
         }
         return "\(dateTimeLine(for: startDate))\n\(dateTimeLine(for: endDate))"
     }
@@ -1081,7 +1704,7 @@ struct EventAddView: View {
     }
 
     /// "9AM" when minutes are 0, otherwise "9:30AM".
-    private func compactEventTime(_ date: Date) -> String {
+    private func compactEventTime(_ date: Date, includePeriod: Bool = true) -> String {
         let calendar = Calendar.current
         let hour24 = calendar.component(.hour, from: date)
         let minute = calendar.component(.minute, from: date)
@@ -1091,7 +1714,9 @@ struct EventAddView: View {
         if minute != 0 {
             text += String(format: ":%02d", minute)
         }
-        text += hour24 < 12 ? "AM" : "PM"
+        if includePeriod {
+            text += hour24 < 12 ? "AM" : "PM"
+        }
         return text
     }
 
@@ -1156,9 +1781,9 @@ struct EventAddView: View {
         preventsLabelWrapping: Bool = false,
         opens sheet: EventAddFieldSheet
     ) -> some View {
-        Button {
+                    Button {
             beginFieldSheet(sheet)
-        } label: {
+                    } label: {
             HStack(alignment: .top, spacing: 8) {
                 Text(label)
                     .foregroundColor(.primary)
@@ -1257,7 +1882,7 @@ struct EventAddView: View {
         return EventTripDayWardrobe.hasAnyDayWardrobeContent(
             forParent: parent,
             userId: userId,
-            in: viewContext
+            in: context
         )
     }
 
@@ -1293,6 +1918,9 @@ struct EventAddView: View {
     }
 
     private var hasUnsavedChanges: Bool {
+        // Ignore Core Data dirtiness from identical property writes / setup (e.g. ensureDecidingMode).
+        // Track real draft mutations via inserts/deletes beyond baseline + explicit field/option diffs.
+        if hasContextInsertsOrDeletesBeyondBaseline { return true }
         if eventName.trimmingCharacters(in: .whitespacesAndNewlines)
             != originalName.trimmingCharacters(in: .whitespacesAndNewlines) { return true }
         if eventTheme.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1311,6 +1939,17 @@ struct EventAddView: View {
         if selectedItems.map(\.objectID) != originalItems.map(\.objectID) { return true }
         if Set(selectedOutfits.map(\.objectID)) != Set(originalOutfits.map(\.objectID)) { return true }
         }
+        if currentOptionsFingerprint() != originalOptionsFingerprint { return true }
+        return false
+    }
+
+    private var hasContextInsertsOrDeletesBeyondBaseline: Bool {
+        guard let child = childContext else { return false }
+        child.processPendingChanges()
+        let inserted = Set(child.insertedObjects.map(\.objectID))
+        let deleted = Set(child.deletedObjects.map(\.objectID))
+        if !inserted.subtracting(baselineInsertedObjectIDs).isEmpty { return true }
+        if !deleted.subtracting(baselineDeletedObjectIDs).isEmpty { return true }
         return false
     }
 
@@ -1359,6 +1998,7 @@ struct EventAddView: View {
         originalItems = selectedItems
         originalOutfits = selectedOutfits
         originalDayWardrobeFingerprints = currentDayWardrobeFingerprints()
+        originalOptionsFingerprint = currentOptionsFingerprint()
         wardrobeAlignedStart = startDate
         wardrobeAlignedEnd = endDate
         captureDayOOTDDiscardSnapshots()
@@ -1371,6 +2011,46 @@ struct EventAddView: View {
             originalLongitude = 0
             originalFullAddress = nil
         }
+    }
+
+    private func captureEditingBaseline() {
+        guard let child = childContext else {
+            baselineInsertedObjectIDs = []
+            baselineDeletedObjectIDs = []
+            return
+        }
+        child.processPendingChanges()
+        baselineInsertedObjectIDs = Set(child.insertedObjects.map(\.objectID))
+        baselineDeletedObjectIDs = Set(child.deletedObjects.map(\.objectID))
+    }
+
+    private func optionsFingerprint(for event: Event?) -> String {
+        guard let event else { return "" }
+        return EventWardrobeOptions.activeOptions(for: event).map { option in
+            let thumbs = EventWardrobeOptions.thumbnails(for: option)
+                .map { $0.id.uriRepresentation().absoluteString }
+                .joined(separator: ",")
+            return "\(option.sortOrder):\(thumbs)"
+        }.joined(separator: "|")
+    }
+
+    private func currentOptionsFingerprint() -> String {
+        if usesPerDayWardrobe {
+            guard let parent = tempEvent ?? eventToEdit,
+                  let parentId = parent.id,
+                  let userId = parent.userId ?? calendarAccountUserId else { return "" }
+            return tripWardrobeDays.map { day in
+                let key = Calendar.current.startOfDay(for: day).timeIntervalSince1970
+                let ootd = EventTripDayWardrobe.findDayOOTD(
+                    parentEventId: parentId,
+                    day: day,
+                    userId: userId,
+                    in: context
+                )
+                return "\(key)=\(optionsFingerprint(for: ootd))"
+            }.joined(separator: ";")
+        }
+        return optionsFingerprint(for: tempEvent ?? eventToEdit)
     }
 
     private func attemptCancel() {
@@ -1394,7 +2074,7 @@ struct EventAddView: View {
         guard let parent = tempEvent else { return }
         if parent.objectID.isTemporaryID {
             do {
-                try viewContext.obtainPermanentIDs(for: [parent])
+                try context.obtainPermanentIDs(for: [parent])
             } catch {
                 print("Error obtaining permanent ID for event before items selection: \(error)")
                 return
@@ -1404,23 +2084,23 @@ struct EventAddView: View {
         let target: Event
         if usesPerDayWardrobe {
             guard let userId = parent.userId ?? calendarAccountUserId else { return }
-            let beforeIDs = Set(viewContext.insertedObjects.compactMap { ($0 as? Event)?.objectID })
+            let beforeIDs = Set(context.insertedObjects.compactMap { ($0 as? Event)?.objectID })
             guard let dayEvent = EventTripDayWardrobe.dayOOTD(
                 forParent: parent,
                 day: focusedTripDay,
                 userId: userId,
-                in: viewContext,
+                in: context,
                 createIfNeeded: true
             ) else { return }
             if dayEvent.objectID.isTemporaryID {
                 do {
-                    try viewContext.obtainPermanentIDs(for: [dayEvent])
+                    try context.obtainPermanentIDs(for: [dayEvent])
                 } catch {
                     print("Error obtaining permanent ID for day OOTD before items selection: \(error)")
                     return
                 }
             }
-            if !beforeIDs.contains(dayEvent.objectID), viewContext.insertedObjects.contains(dayEvent) {
+            if !beforeIDs.contains(dayEvent.objectID), context.insertedObjects.contains(dayEvent) {
                 sessionCreatedDayOOTDObjectIDs.insert(dayEvent.objectID)
             }
             dayEvent.eventVisibility = parent.eventVisibility
@@ -1429,36 +2109,198 @@ struct EventAddView: View {
             target = parent
         }
 
-        navigationPath.append(CalendarRoute.items(target.objectID.uriRepresentation().absoluteString))
+        itemsSelectionDraft.eventAddEditingContext = context
+        navigationPath.append(
+            CalendarRoute.items(target.objectID.uriRepresentation().absoluteString)
+        )
+    }
+
+    private func ensureWardrobeSourceForOptions() -> Event? {
+        if isWardrobeGridLayout {
+            isWardrobeGridLayout = false
+        }
+        if tempEvent == nil {
+            createTempEvent()
+        } else {
+            updateTempEvent()
+        }
+        guard let parent = tempEvent else { return nil }
+        if parent.objectID.isTemporaryID {
+            do {
+                try context.obtainPermanentIDs(for: [parent])
+            } catch {
+                print("Error obtaining permanent ID before options: \(error)")
+            return nil
+        }
+        }
+        if usesPerDayWardrobe {
+            guard let userId = parent.userId ?? calendarAccountUserId else { return nil }
+            let beforeIDs = Set(context.insertedObjects.compactMap { ($0 as? Event)?.objectID })
+            guard let dayEvent = EventTripDayWardrobe.dayOOTD(
+                forParent: parent,
+                day: focusedTripDay,
+                userId: userId,
+                in: context,
+                createIfNeeded: true
+            ) else { return nil }
+            if dayEvent.objectID.isTemporaryID {
+                do {
+                    try context.obtainPermanentIDs(for: [dayEvent])
+                } catch {
+                    print("Error obtaining permanent ID for day OOTD before options: \(error)")
+                    return nil
+                }
+            }
+            if !beforeIDs.contains(dayEvent.objectID), context.insertedObjects.contains(dayEvent) {
+                sessionCreatedDayOOTDObjectIDs.insert(dayEvent.objectID)
+            }
+            dayEvent.eventVisibility = parent.eventVisibility
+            return dayEvent
+        }
+        return parent
+    }
+
+    private func ensureDecidingMode() {
+        guard let event = ensureWardrobeSourceForOptions() else { return }
+        _ = EventWardrobeOptions.ensureOptionsMode(
+            on: event,
+            userId: event.userId ?? calendarAccountUserId,
+            in: context
+        )
+        heroSegment = .tshirt
+        refreshToken = UUID()
+    }
+
+    private func handleOptionSlotTap(option: EventWardrobeOption?, absoluteIndex: Int) {
+        if let option {
+            openOptionItemsSelection(option)
+            return
+        }
+        guard let event = ensureWardrobeSourceForOptions() else { return }
+        var options = EventWardrobeOptions.activeOptions(for: event)
+        while options.count <= absoluteIndex {
+            _ = EventWardrobeOptions.createOption(
+                on: event,
+                userId: event.userId ?? calendarAccountUserId,
+                in: context
+            )
+            options = EventWardrobeOptions.activeOptions(for: event)
+        }
+        guard absoluteIndex < options.count else { return }
+        openOptionItemsSelection(options[absoluteIndex])
+    }
+
+    private func openOptionItemsSelection(_ option: EventWardrobeOption) {
+        guard let event = option.event ?? ensureWardrobeSourceForOptions() else { return }
+        if option.objectID.isTemporaryID {
+            do {
+                try context.obtainPermanentIDs(for: [option])
+            } catch {
+                print("Error obtaining permanent ID for option: \(error)")
+                return
+            }
+        }
+            if event.objectID.isTemporaryID {
+                do {
+                try context.obtainPermanentIDs(for: [event])
+                } catch {
+                print("Error obtaining permanent ID for event (option pick): \(error)")
+                return
+            }
+        }
+        itemsSelectionDraft.eventAddEditingContext = context
+        navigationPath.append(
+            CalendarRoute.optionItems(
+                eventURI: event.objectID.uriRepresentation().absoluteString,
+                optionURI: option.objectID.uriRepresentation().absoluteString
+            )
+        )
+    }
+
+    private func removeWardrobeOption(_ option: EventWardrobeOption) {
+        let objectID = option.objectID
+        let event = option.event
+        if let items = option.items as? NSOrderedSet {
+            option.removeFromItems(items)
+        }
+        if let outfits = option.outfits as? Set<Outfit> {
+            for outfit in outfits {
+                option.removeFromOutfits(outfit)
+            }
+        }
+        softDelete(option)
+        localOptionReactions.removeValue(forKey: objectID)
+        if reactionPickerOptionID == objectID {
+            reactionPickerOptionID = nil
+        }
+        if let event {
+            setUpdatedAt(event)
+        }
+        // Keep changes in the child context until Save.
+        refreshToken = UUID()
+    }
+
+    private func clearWearingWardrobe() {
+        let target: Event?
+        if usesPerDayWardrobe {
+            target = wardrobeSourceEvent
+        } else {
+            if tempEvent == nil {
+                createTempEvent()
+            }
+            target = tempEvent
+        }
+        guard let target else { return }
+        EventTripDayWardrobe.clearItemsAndOutfits(on: target)
+        heroSegment = .tshirt
+        refreshToken = UUID()
+    }
+
+    private var finalizeOptionAlertTitle: String {
+        guard let option = optionPendingFinalize else { return "Wear this?" }
+        let letter = EventWardrobeOptions.optionLetter(for: option, among: wardrobeOptions)
+        return "Wear Option \(letter)?"
+    }
+
+    private func promptWearOption(_ option: EventWardrobeOption) {
+        guard EventWardrobeOptions.hasWardrobeContent(option) else { return }
+        optionPendingFinalize = option
+        showFinalizeOptionConfirm = true
+    }
+
+    private func finalizeWardrobeOption(_ option: EventWardrobeOption) {
+        guard let event = option.event ?? wardrobeSourceEvent else { return }
+        EventWardrobeOptions.finalize(option: option, onto: event, in: context)
+        wardrobeIntentMode = .wearing
+        optionPendingFinalize = nil
+        refreshToken = UUID()
     }
 
     private func cancelEditing(discardingChanges: Bool) {
-        if let event = eventToEdit {
+        itemsSelectionDraft.eventAddEditingContext = nil
+        if eventToEdit != nil {
             if discardingChanges {
-                discardSessionDayOOTDsIfNeeded()
-                restoreDayOOTDsFromDiscardSnapshots()
-                restoreEventFromOriginals(event)
-            }
-            dismiss()
+                // Drop uncommitted child edits; restore parent only if anything was pushed (e.g. invites).
+                childContext?.rollback()
+                if let objectID = eventToEdit?.objectID,
+                   let parentEvent = try? parentContext.existingObject(with: objectID) as? Event,
+                   parentContext.hasChanges || didPersistDraftToStore {
+                    discardSessionDayOOTDsIfNeeded()
+                    restoreDayOOTDsFromDiscardSnapshots()
+                    restoreEventFromOriginals(parentEvent)
+                    persistParentContextIfNeeded()
+                }
+            } else {
+                childContext?.rollback()
+        }
+        dismiss()
             return
         }
 
-        discardSessionDayOOTDsIfNeeded()
-
-        // New event: remove any temp/draft row created during this session.
-        if let event = tempEvent {
-            if event.objectID.isTemporaryID {
-                viewContext.delete(event)
-            } else {
-                softDelete(event)
-                do {
-                    try viewContext.save()
-                    SyncService.shared.syncEventIfNeeded(event)
-                } catch {
-                    print("Error soft-deleting unsaved event: \(error)")
-                }
-            }
-        }
+        // New event: discard the child draft entirely — never soft-delete/sync a half-created row.
+        childContext?.rollback()
+        tempEvent = nil
+        sessionCreatedDayOOTDObjectIDs.removeAll()
         dismiss()
     }
 
@@ -1469,7 +2311,7 @@ struct EventAddView: View {
         let linked = EventTripDayWardrobe.linkedDayOOTDs(
             forParent: parent,
             userId: userId,
-            in: viewContext
+            in: context
         )
         dayOOTDDiscardSnapshots = linked.map { DayOOTDDiscardSnapshot(event: $0) }
     }
@@ -1477,7 +2319,8 @@ struct EventAddView: View {
     private func restoreDayOOTDsFromDiscardSnapshots() {
         guard !dayOOTDDiscardSnapshots.isEmpty else { return }
         for snapshot in dayOOTDDiscardSnapshots {
-            guard let event = try? viewContext.existingObject(with: snapshot.objectID) as? Event else {
+            guard let event = try? parentContext.existingObject(with: snapshot.objectID) as? Event
+                    ?? (try? context.existingObject(with: snapshot.objectID) as? Event) else {
                 continue
             }
             event.startDate = snapshot.startDate
@@ -1510,20 +2353,22 @@ struct EventAddView: View {
 
     private func managedItem(forURI uriString: String) -> Item? {
         guard let url = URL(string: uriString),
-              let objectID = viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url),
-              let item = try? viewContext.existingObject(with: objectID) as? Item else {
+              let objectID = parentContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url)
+                ?? context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url) else {
             return nil
         }
-        return item
+        return (try? parentContext.existingObject(with: objectID) as? Item)
+            ?? (try? context.existingObject(with: objectID) as? Item)
     }
 
     private func managedOutfit(forURI uriString: String) -> Outfit? {
         guard let url = URL(string: uriString),
-              let objectID = viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url),
-              let outfit = try? viewContext.existingObject(with: objectID) as? Outfit else {
+              let objectID = parentContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url)
+                ?? context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: url) else {
             return nil
         }
-        return outfit
+        return (try? parentContext.existingObject(with: objectID) as? Outfit)
+            ?? (try? context.existingObject(with: objectID) as? Outfit)
     }
 
     private func restoreEventFromOriginals(_ event: Event) {
@@ -1554,14 +2399,7 @@ struct EventAddView: View {
         for outfit in originalOutfits {
             event.addToOutfits(outfit)
         }
-
-        guard viewContext.hasChanges else { return }
-        do {
-            try viewContext.save()
-            SyncService.shared.syncEventIfNeeded(event)
-        } catch {
-            print("Error restoring event after discard: \(error)")
-        }
+        setUpdatedAt(event)
     }
 
     private var minEndDate: Date {
@@ -1641,12 +2479,50 @@ struct EventAddView: View {
         }
     }
     
+    private func ensureChildContext() {
+        guard childContext == nil else { return }
+        let child = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+        child.parent = parentContext
+        child.automaticallyMergesChangesFromParent = true
+        child.name = "EventAddEditing"
+        childContext = child
+    }
+
+    /// Pushes child → parent → disk. Only call from Save / invite persistence.
+    private func persistEditingContextToStore() throws {
+        ensureChildContext()
+        if context.hasChanges {
+            try context.save()
+        }
+        if parentContext.hasChanges {
+            try parentContext.save()
+        }
+        didPersistDraftToStore = true
+    }
+
+    private func persistParentContextIfNeeded() {
+        guard parentContext.hasChanges else { return }
+        do {
+            try parentContext.save()
+        } catch {
+            print("Error saving parent context after discard restore: \(error)")
+        }
+    }
+    
     // MARK: - Temp Event
     private func createTempEvent() {
+        ensureChildContext()
         if tempEvent == nil {
-            // Use existing event if editing, otherwise create new
-            let newEvent = eventToEdit ?? Event(context: viewContext)
-            if eventToEdit == nil {
+            let newEvent: Event
+            if let eventToEdit {
+                if let existing = try? context.existingObject(with: eventToEdit.objectID) as? Event {
+                    newEvent = existing
+                } else {
+                    newEvent = Event(context: context)
+                    newEvent.id = eventToEdit.id ?? UUID()
+                }
+            } else {
+                newEvent = Event(context: context)
                 newEvent.id = UUID()
                 newEvent.userId = calendarAccountUserId
                 newEvent.eventVisibility = .private
@@ -1725,9 +2601,9 @@ struct EventAddView: View {
         }
         guard let placemark = locationDraft.selectedPlacemark,
               let postalAddress = placemark.postalAddress else { return }
-        let formatter = CNPostalAddressFormatter()
-        event.fullAddress = formatter.string(from: postalAddress).replacingOccurrences(of: "\n", with: ", ")
-    }
+                let formatter = CNPostalAddressFormatter()
+                event.fullAddress = formatter.string(from: postalAddress).replacingOccurrences(of: "\n", with: ", ")
+            }
     
     // MARK: - Save
 
@@ -1748,7 +2624,7 @@ struct EventAddView: View {
                 parentEventId: parentId,
                 day: day,
                 userId: userId,
-                in: viewContext
+                in: context
             )
             result[key] = wardrobeFingerprint(for: ootd)
         }
@@ -1757,7 +2633,9 @@ struct EventAddView: View {
 
     private func discardSessionDayOOTDsIfNeeded() {
         for objectID in sessionCreatedDayOOTDObjectIDs {
-            if let event = try? viewContext.existingObject(with: objectID) as? Event {
+            if let event = try? parentContext.existingObject(with: objectID) as? Event {
+                softDelete(event)
+            } else if let event = try? context.existingObject(with: objectID) as? Event {
                 softDelete(event)
             }
         }
@@ -1765,9 +2643,9 @@ struct EventAddView: View {
     }
 
     private func refreshWardrobeEventsFromStore() {
-        viewContext.processPendingChanges()
+        context.processPendingChanges()
         if let event = tempEvent {
-            viewContext.refresh(event, mergeChanges: true)
+            context.refresh(event, mergeChanges: true)
         }
         guard usesPerDayWardrobe,
               let parent = tempEvent ?? eventToEdit,
@@ -1778,23 +2656,11 @@ struct EventAddView: View {
                 parentEventId: parentId,
                 day: day,
                 userId: userId,
-                in: viewContext
+                in: context
             ) {
-                viewContext.refresh(dayEvent, mergeChanges: true)
+                context.refresh(dayEvent, mergeChanges: true)
             }
         }
-    }
-
-    private func shouldPromptSaveWardrobeOnEventSave() -> Bool {
-        refreshWardrobeEventsFromStore()
-        if usesPerDayWardrobe {
-            guard let parent = tempEvent,
-                  let userId = parent.userId ?? calendarAccountUserId else { return false }
-            return hasPerDayOOTDsWithMultipleLooseItems(parent: parent, userId: userId)
-        }
-        guard let wardrobeEvent = wardrobeSourceEvent ?? tempEvent else { return false }
-        return EventTripDayWardrobe.shouldPromptSaveLooseItemsAsOutfit(on: wardrobeEvent)
-            || selectedItems.count > 1
     }
 
     private func attemptSaveEvent() {
@@ -1807,29 +2673,14 @@ struct EventAddView: View {
         }
         guard tempEvent != nil else { return }
 
-        if shouldPromptSaveWardrobeOnEventSave() {
-            showSaveAsOutfitAlert = true
-            return
-        }
-        commitSaveEvent(saveMultipleAsOutfit: nil)
+        // Items-vs-outfit is decided in EventIndividualItemSelection when saving the wearing
+        // wardrobe from closet — do not prompt again on event Save.
+        commitSaveEvent()
     }
 
-    private func hasPerDayOOTDsWithMultipleLooseItems(parent: Event, userId: String) -> Bool {
-        let days = EventTripDayWardrobe.days(from: startDate, to: endDate)
-        return days.contains { day in
-            guard let dayEvent = EventTripDayWardrobe.findDayOOTD(
-                parentEventId: parent.id ?? UUID(),
-                day: day,
-                userId: userId,
-                in: viewContext
-            ) else { return false }
-            return EventTripDayWardrobe.shouldPromptSaveLooseItemsAsOutfit(on: dayEvent)
-        }
-    }
-
-    private func commitSaveEvent(saveMultipleAsOutfit: Bool?) {
+    private func commitSaveEvent() {
         guard canSaveEvent else { return }
-        guard hasUnsavedChanges || saveMultipleAsOutfit != nil else { return }
+        guard hasUnsavedChanges else { return }
 
         normalizeAllDayDatesIfNeeded()
 
@@ -1862,7 +2713,6 @@ struct EventAddView: View {
             setUpdatedAt(event)
         }
 
-        var newlyCreatedOutfits: [Outfit] = []
         var dayEventsToSync: [Event] = []
         if usesPerDayWardrobe, let userId = event.userId ?? calendarAccountUserId {
             let days = EventTripDayWardrobe.days(from: startDate, to: endDate)
@@ -1870,27 +2720,17 @@ struct EventAddView: View {
                 forParent: event,
                 keepingDays: days,
                 userId: userId,
-                in: viewContext
+                in: context
             )
             for day in days {
                 guard let dayEvent = EventTripDayWardrobe.findDayOOTD(
                     parentEventId: event.id ?? UUID(),
                     day: day,
                     userId: userId,
-                    in: viewContext
+                    in: context
                 ) else { continue }
                 dayEvent.eventVisibility = event.eventVisibility
-                if EventTripDayWardrobe.shouldMaterializeLooseItemsOnSave(
-                    on: dayEvent,
-                    saveMultipleAsOutfit: saveMultipleAsOutfit
-                ),
-                   let outfit = EventTripDayWardrobe.materializeLooseItemsIfNeeded(
-                    on: dayEvent,
-                    userId: userId,
-                    in: viewContext
-                ) {
-                    newlyCreatedOutfits.append(outfit)
-                }
+                // Loose items vs outfit already resolved when the day wardrobe was saved from closet.
                 if dayEvent.createdAt == nil {
                     setCreatedAndUpdatedAt(dayEvent)
                 } else {
@@ -1907,33 +2747,24 @@ struct EventAddView: View {
                     event.removeFromOutfits(outfit)
                 }
             }
-        } else if let userId = event.userId ?? calendarAccountUserId,
-                  EventTripDayWardrobe.shouldMaterializeLooseItemsOnSave(
-                    on: event,
-                    saveMultipleAsOutfit: saveMultipleAsOutfit
-                  ),
-                  let outfit = EventTripDayWardrobe.materializeLooseItemsIfNeeded(
-                    on: event,
-                    userId: userId,
-                    in: viewContext
-                  ) {
-            newlyCreatedOutfits.append(outfit)
         }
 
         do {
-            try viewContext.save()
-            for outfit in newlyCreatedOutfits {
-                SyncService.shared.syncOutfitIfNeeded(outfit)
-            }
+            try persistEditingContextToStore()
             for dayEvent in dayEventsToSync {
-                SyncService.shared.syncEventIfNeeded(dayEvent)
+                SyncService.shared.syncEventIfNeeded(eventInParent(dayEvent) ?? dayEvent)
             }
-            SyncService.shared.syncEventIfNeeded(event)
+            SyncService.shared.syncEventIfNeeded(eventInParent(event) ?? event)
             sessionCreatedDayOOTDObjectIDs.removeAll()
+            itemsSelectionDraft.eventAddEditingContext = nil
             dismiss()
         } catch {
             print("Error saving event: \(error)")
         }
+    }
+
+    private func eventInParent(_ event: Event) -> Event? {
+        try? parentContext.existingObject(with: event.objectID) as? Event
     }
 
     @MainActor
@@ -1952,65 +2783,11 @@ struct EventAddView: View {
             print("⚠️ Could not load event participants: \(error.localizedDescription)")
         }
     }
-
-    @MainActor
-    private func ensureEventSavedForInvite() async throws -> UUID {
-        let trimmedName = eventName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty else {
-            throw NSError(
-                domain: "EventAddView",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Add an event name before inviting friends."]
-            )
-        }
-
-        if tempEvent == nil {
-            createTempEvent()
-        } else {
-            updateTempEvent()
-        }
-
-        guard let event = tempEvent else {
-            throw NSError(
-                domain: "EventAddView",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Could not prepare this event."]
-            )
-        }
-
-        event.name = trimmedName
-        syncEventUserIdFromLinkedEntities(event)
-        if (event.userId == nil || (event.userId ?? "").isEmpty), let uid = calendarAccountUserId {
-            event.userId = uid
-        }
-
-        if event.objectID.isTemporaryID {
-            try viewContext.obtainPermanentIDs(for: [event])
-        }
-
-        if event.createdAt == nil {
-            setCreatedAndUpdatedAt(event)
-        } else {
-            setUpdatedAt(event)
-        }
-
-        try viewContext.save()
-        try await SyncService.shared.syncEventNow(event)
-
-        guard let eventId = event.id else {
-            throw NSError(
-                domain: "EventAddView",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Could not sync this event."]
-            )
-        }
-        return eventId
-    }
 }
 
-// MARK: - Event invites
+// MARK: - Event invites (Event Detail; Add deferred — see event-add-invites-deferred)
 
-private enum EventInvitesSegment: String, CaseIterable, Identifiable {
+enum EventInvitesSegment: String, CaseIterable, Identifiable {
     case participants
     case friends
 
@@ -2024,7 +2801,7 @@ private enum EventInvitesSegment: String, CaseIterable, Identifiable {
     }
 }
 
-private struct EventParticipantsSheet: View {
+struct EventParticipantsSheet: View {
     let hostProfile: PublicUserProfile?
     let eventName: String
     @Binding var participants: [EventParticipantRecord]
@@ -2400,7 +3177,14 @@ private struct EventAddNotesSheet: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            SelectionPanelHeader(title: "Notes")
+            SelectionPanelHeader(title: "Notes") {
+                EmptyView()
+            } trailing: {
+                Button("Save") {
+                    text = draft
+                    dismiss()
+                }
+            }
             TextEditor(text: $draft)
                 .frame(minHeight: 200)
                 .padding(4)
@@ -2408,11 +3192,6 @@ private struct EventAddNotesSheet: View {
                 .cornerRadius(8)
                 .focused($isFocused)
                 .padding(.horizontal)
-            Button("Save") {
-                text = draft
-                dismiss()
-            }
-            .buttonStyle(.borderedProminent)
             Spacer()
         }
         .onAppear {
@@ -2743,8 +3522,8 @@ struct LocationSearchView: View {
                     autocorrectionType: .no
                 )
                 .onChange(of: query) { _, newValue in
-                    searchManager.updateQuery(newValue)
-                }
+                        searchManager.updateQuery(newValue)
+                    }
 
                 if !query.isEmpty {
                     Button {

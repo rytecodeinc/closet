@@ -18,27 +18,21 @@ struct SetOutfitNotesView: View {
 
     var body: some View {
         VStack(spacing: 20) {
-            SelectionPanelHeader(title: "Notes")
-            
-            VStack(alignment: .leading, spacing: 12) {
-                TextEditor(text: $notesText)
-                   // .frame(minHeight: 200)
-                    .padding(3)
-                    .background(Color(.systemGray6))
-                    .cornerRadius(8)
-                    .focused($isTextFieldFocused)
-                    .padding(.horizontal)
-                
-                HStack {
-                    Spacer()
-                    Button("Save") {
-                        saveNotes()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .padding(.horizontal)
-                    Spacer()
+            SelectionPanelHeader(title: "Notes") {
+                EmptyView()
+            } trailing: {
+                Button("Save") {
+                    saveNotes()
                 }
             }
+            
+            TextEditor(text: $notesText)
+               // .frame(minHeight: 200)
+                .padding(3)
+                .background(Color(.systemGray6))
+                .cornerRadius(8)
+                .focused($isTextFieldFocused)
+                .padding(.horizontal)
             
             Spacer()
         }
