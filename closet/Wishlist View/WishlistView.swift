@@ -51,7 +51,10 @@ struct WishlistView: View {
     @State private var selectedWishlist: Wardrobe?
     @State private var showWishlistSheet = false
     @State private var newWishlistName: String = ""
+    @State private var newWishlistNameError: String?
     @State private var isCreatingNewWishlist = false
+    /// Set when + dismisses the wardrobe sheet; the name dialog opens in `onDismiss`.
+    @State private var openCreateNameAfterSheetDismiss = false
     @State private var showRenameWardrobeAlert = false
     @State private var renameTargetWardrobe: Wardrobe?
     @State private var renameDraft: String = ""
@@ -126,22 +129,36 @@ struct WishlistView: View {
                     guard tab == .wishlist else { return }
                     consumePendingShareAddIfNeeded()
                 }
-                .alert("New Wishlist", isPresented: $isCreatingNewWishlist) {
-                    createWishlistAlertButtons()
-                } message: {
-                    Text(newWishlistNameValidation.alertMessage(emptyPrompt: "Enter a name for your new wishlist"))
-                }
                 .onChange(of: newWishlistName) { _, value in
                     let limited = WardrobeNaming.limitingTyping(value)
-                    if limited != value { newWishlistName = limited }
+                    if limited != value {
+                        newWishlistName = limited
+                        return
+                    }
+                    if newWishlistNameError != nil {
+                        newWishlistNameError = WardrobeNaming.validate(
+                            limited,
+                            type: "wishlist",
+                            existing: userWishlists
+                        ).rejectionMessage
+                    }
                 }
                 .onChange(of: renameDraft) { _, value in
                     let limited = WardrobeNaming.limitingTyping(value)
                     if limited != value { renameDraft = limited }
                 }
-                .sheet(isPresented: $showWishlistSheet) {
+                .sheet(isPresented: $showWishlistSheet, onDismiss: {
+                    guard openCreateNameAfterSheetDismiss else { return }
+                    openCreateNameAfterSheetDismiss = false
+                    isCreatingNewWishlist = true
+                }) {
                     wishlistSelectionSheet()
                 }
+        }
+        .overlay {
+            if isCreatingNewWishlist {
+                newWishlistNameDialog()
+            }
         }
     }
 }
@@ -380,6 +397,7 @@ private extension WishlistView {
         Button {
             showWishlistSheet = true
             isCreatingNewWishlist = false
+            newWishlistNameError = nil
         } label: {
             HStack(spacing: 4) {
                 Text(selectedWishlist?.name ?? "Select Wishlist")
@@ -422,19 +440,37 @@ private extension WishlistView {
         }
     }
     
-    func createWishlistAlertButtons() -> some View {
-        Group {
-            TextField("i.e. Summer Items, Gifts", text: $newWishlistName)
-                .textInputAutocapitalization(.words)
-            Button("Create") {
-                if let newWishlist = createNewWishlist(named: newWishlistName) {
-                    selectedWishlist = newWishlist
-                }
-                showWishlistSheet = false
-            }
-            .disabled(!newWishlistNameValidation.isValid)
-            Button("Cancel", role: .cancel) { }
+    func newWishlistNameDialog() -> some View {
+        WardrobeNameEntryAlert(
+            title: "New Wishlist",
+            placeholder: "i.e. Summer Items, Gifts",
+            name: $newWishlistName,
+            errorMessage: newWishlistNameError,
+            onCancel: cancelNewWishlistNameDialog,
+            onSave: saveNewWishlistFromNameDialog
+        )
+    }
+
+    func cancelNewWishlistNameDialog() {
+        isCreatingNewWishlist = false
+        newWishlistNameError = nil
+        newWishlistName = ""
+    }
+
+    func saveNewWishlistFromNameDialog() {
+        if let message = newWishlistNameValidation.rejectionMessage {
+            newWishlistNameError = message
+            return
         }
+        guard let newWishlist = createNewWishlist(named: newWishlistName) else {
+            newWishlistNameError = "Couldn’t save this wishlist."
+            return
+        }
+        selectedWishlist = newWishlist
+        isCreatingNewWishlist = false
+        newWishlistNameError = nil
+        newWishlistName = ""
+        showWishlistSheet = false
     }
     
     @ViewBuilder
@@ -533,7 +569,9 @@ private extension WishlistView {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         newWishlistName = ""
-                        isCreatingNewWishlist = true
+                        newWishlistNameError = nil
+                        openCreateNameAfterSheetDismiss = true
+                        showWishlistSheet = false
                     } label: {
                         HStack {
                             Text("Add")

@@ -51,7 +51,10 @@ struct ClosetView: View {
     @State private var selectedWardrobe: Wardrobe?
     @State private var showClosetSheet = false
     @State private var newClosetName: String = ""
+    @State private var newClosetNameError: String?
     @State private var isCreatingNewCloset = false
+    /// Set when + dismisses the wardrobe sheet; the name dialog opens in `onDismiss`.
+    @State private var openCreateNameAfterSheetDismiss = false
     @State private var showRenameWardrobeAlert = false
     @State private var renameTargetWardrobe: Wardrobe?
     @State private var renameDraft: String = ""
@@ -128,22 +131,36 @@ struct ClosetView: View {
                     guard tab == .closet else { return }
                     consumePendingShareAddIfNeeded()
                 }
-                .alert("New Wardrobe", isPresented: $isCreatingNewCloset) {
-                    createClosetAlertButtons()
-                } message: {
-                    Text(newClosetNameValidation.alertMessage(emptyPrompt: "Enter a name for your new closet"))
-                }
                 .onChange(of: newClosetName) { _, value in
                     let limited = WardrobeNaming.limitingTyping(value)
-                    if limited != value { newClosetName = limited }
+                    if limited != value {
+                        newClosetName = limited
+                        return
+                    }
+                    if newClosetNameError != nil {
+                        newClosetNameError = WardrobeNaming.validate(
+                            limited,
+                            type: "closet",
+                            existing: userClosets
+                        ).rejectionMessage
+                    }
                 }
                 .onChange(of: renameDraft) { _, value in
                     let limited = WardrobeNaming.limitingTyping(value)
                     if limited != value { renameDraft = limited }
                 }
-                .sheet(isPresented: $showClosetSheet) {
+                .sheet(isPresented: $showClosetSheet, onDismiss: {
+                    guard openCreateNameAfterSheetDismiss else { return }
+                    openCreateNameAfterSheetDismiss = false
+                    isCreatingNewCloset = true
+                }) {
                     closetSelectionSheet()
                 }
+        }
+        .overlay {
+            if isCreatingNewCloset {
+                newClosetNameDialog()
+            }
         }
     }
 }
@@ -427,6 +444,7 @@ private extension ClosetView {
         Button {
             showClosetSheet = true
             isCreatingNewCloset = false
+            newClosetNameError = nil
         } label: {
             HStack(spacing: 4) {
                 Text(selectedWardrobe?.name ?? "Select Closet")
@@ -470,19 +488,37 @@ private extension ClosetView {
     }
 
     
-    func createClosetAlertButtons() -> some View {
-        Group {
-            TextField("i.e. Vacation, Business Trip", text: $newClosetName)
-                .textInputAutocapitalization(.words)
-            Button("Create") {
-                if let newCloset = createNewCloset(named: newClosetName) {
-                    selectedWardrobe = newCloset
-                }
-                showClosetSheet = false
-            }
-            .disabled(!newClosetNameValidation.isValid)
-            Button("Cancel", role: .cancel) { }
+    func newClosetNameDialog() -> some View {
+        WardrobeNameEntryAlert(
+            title: "New Wardrobe",
+            placeholder: "i.e. Vacation, Business Trip",
+            name: $newClosetName,
+            errorMessage: newClosetNameError,
+            onCancel: cancelNewClosetNameDialog,
+            onSave: saveNewClosetFromNameDialog
+        )
+    }
+
+    func cancelNewClosetNameDialog() {
+        isCreatingNewCloset = false
+        newClosetNameError = nil
+        newClosetName = ""
+    }
+
+    func saveNewClosetFromNameDialog() {
+        if let message = newClosetNameValidation.rejectionMessage {
+            newClosetNameError = message
+            return
         }
+        guard let newCloset = createNewCloset(named: newClosetName) else {
+            newClosetNameError = "Couldn’t save this wardrobe."
+            return
+        }
+        selectedWardrobe = newCloset
+        isCreatingNewCloset = false
+        newClosetNameError = nil
+        newClosetName = ""
+        showClosetSheet = false
     }
     
     @ViewBuilder
@@ -582,10 +618,9 @@ private extension ClosetView {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         newClosetName = ""
+                        newClosetNameError = nil
+                        openCreateNameAfterSheetDismiss = true
                         showClosetSheet = false
-                       // DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            isCreatingNewCloset = true
-                       // }
                     } label: {
                         Image(systemName: "plus")
                     }

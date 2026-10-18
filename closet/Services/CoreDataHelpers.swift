@@ -29,10 +29,11 @@ enum WardrobeNaming {
             return nil
         }
 
-        func alertMessage(emptyPrompt: String) -> String {
+        /// Why Save must be refused. Nil when the name can be saved.
+        var rejectionMessage: String? {
             switch self {
             case .valid:
-                return emptyPrompt
+                return nil
             case .empty:
                 return "Name can’t be empty"
             case .tooLong:
@@ -40,6 +41,10 @@ enum WardrobeNaming {
             case .duplicate(let existingName, let typeNoun):
                 return "You already have a \(typeNoun) named \(existingName)"
             }
+        }
+
+        func alertMessage(emptyPrompt: String) -> String {
+            rejectionMessage ?? emptyPrompt
         }
     }
 
