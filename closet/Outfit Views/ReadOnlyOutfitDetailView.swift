@@ -13,11 +13,11 @@ struct ReadOnlyOutfitDetailView: View {
     let ownerUserId: UUID
     let wardrobeId: UUID
     let outfitSummary: VisibleWardrobeOutfit
-    /// When set, loads detail via Redress RPC (friends/public wardrobes) instead of public-only visible RPC.
+    /// When set, loads detail via Redress RPC (visibility-aware) instead of public-only visible RPC.
     var redressRecipientUserId: UUID? = nil
     /// Closet vs wishlist — forwarded when opening nested item detail.
     var wardrobeType: String = "closet"
-    /// Owner profile for nested item Redress; unused for outfit-level actions.
+    /// Owner profile for nested item / outfit Redress.
     var ownerProfile: PublicUserProfile? = nil
     /// Shared with Profile / Closet grid — same pattern as `ItemFilterView`.
     var tabBarHideState: TabBarHideState? = nil
@@ -38,6 +38,7 @@ struct ReadOnlyOutfitDetailView: View {
     @State private var isOutfitImageFullScreen = false
     @State private var fullscreenPageIndex = 0
     @State private var selectedItem: VisibleWardrobeItem?
+    @State private var redressDestination: RedressOutfitDestination?
     @State private var likeCount = 0
     @State private var isLikedByMe = false
     @State private var isLikeBusy = false
@@ -68,6 +69,21 @@ struct ReadOnlyOutfitDetailView: View {
 
     private var isViewingOwnContent: Bool {
         authSession.userId == ownerUserId
+    }
+
+    private var canRedress: Bool {
+        appCapabilities.enablesFriendsAndSharing
+            && authSession.userId != nil
+            && authSession.userId != ownerUserId
+    }
+
+    private var resolvedOwnerProfile: PublicUserProfile {
+        if let ownerProfile { return ownerProfile }
+        return PublicUserProfile(userId: ownerUserId, username: "", displayName: nil)
+    }
+
+    private var normalizedWardrobeType: String {
+        wardrobeType.lowercased() == "wishlist" ? "wishlist" : "closet"
     }
 
     private var historyDate: Date? {
@@ -192,11 +208,40 @@ struct ReadOnlyOutfitDetailView: View {
                         ownerUserId: ownerUserId,
                         wardrobeId: wardrobeId,
                         itemSummary: item,
-                        wardrobeType: wardrobeType.lowercased() == "wishlist" ? "wishlist" : "closet",
+                        wardrobeType: normalizedWardrobeType,
                         ownerProfile: ownerProfile,
                         tabBarHideState: tabBarHideState
                     )
                 }
+                .navigationDestination(item: $redressDestination) { destination in
+                    OutfitAddView(
+                        redressRecipient: destination.recipient,
+                        preselectedWardrobeType: destination.wardrobeType,
+                        preselectedWardrobeId: destination.wardrobeId,
+                        editingProposedName: destination.proposedName,
+                        editingItemThumbnails: destination.itemThumbnails,
+                        editingItemTransforms: destination.itemTransforms,
+                        sessionID: destination.id
+                    )
+                }
+        }
+    }
+
+    private func openRedress() {
+        guard canRedress else { return }
+        let destination = RedressOutfitDestination(
+            id: UUID(),
+            recipient: resolvedOwnerProfile,
+            wardrobeType: normalizedWardrobeType,
+            wardrobeId: wardrobeId,
+            proposedName: displayName,
+            itemThumbnails: itemThumbs,
+            itemTransforms: detail?.itemTransforms ?? []
+        )
+        if let navigationPath {
+            navigationPath.wrappedValue.append(ProfileRoute.outfitRedress(destination))
+        } else {
+            redressDestination = destination
         }
     }
 
@@ -239,14 +284,14 @@ struct ReadOnlyOutfitDetailView: View {
                         likeCount: likeCount,
                         showsLikeButton: true,
                         isLikeInteractive: canToggleLike,
-                        showsRedressButton: false,
+                        showsRedressButton: canRedress,
                         // Own profile: friends share sheet. Other users: deferred messaging.
                         showsShareButton: isViewingOwnContent && appCapabilities.enablesFriendsAndSharing,
                         showsMoveToClosetButton: false,
                         showsWornSegment: true,
                         disabledSegments: wornURL != nil ? [] : [.worn],
                         onLike: { toggleLike() },
-                        onRedress: {},
+                        onRedress: { openRedress() },
                         onShare: { showShareFriendsSheet = true },
                         onMoveToCloset: {}
                     )
@@ -294,9 +339,10 @@ struct ReadOnlyOutfitDetailView: View {
         HStack {
             Text("ITEMS")
                 .fontWeight(.semibold)
+                .foregroundColor(Color.accentColor)
             Spacer()
             Image(systemName: isItemsSectionExpanded ? "minus" : "plus")
-                .foregroundColor(.gray)
+                .foregroundColor(Color.accentColor)
                 .font(.caption)
         }
         .contentShape(Rectangle())
@@ -311,9 +357,10 @@ struct ReadOnlyOutfitDetailView: View {
         HStack {
             Text("ATTRIBUTES")
                 .fontWeight(.semibold)
+                .foregroundColor(Color.accentColor)
             Spacer()
             Image(systemName: isAttributesExpanded ? "minus" : "plus")
-                .foregroundColor(.gray)
+                .foregroundColor(Color.accentColor)
                 .font(.caption)
         }
         .contentShape(Rectangle())
@@ -397,7 +444,9 @@ struct ReadOnlyOutfitDetailView: View {
                 throw URLError(.cannotDecodeContentData)
             }
             await MainActor.run {
-                shareItems = [image]
+                shareItems = [
+                    PhotoStorageEncoder.activityShareItem(for: image, suggestedName: displayName)
+                ]
                 showShareSheet = true
             }
         } catch {

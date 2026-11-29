@@ -1,0 +1,17 @@
+---
+description: Deferred — revisit Friends-only gate for share and invite (Redress is visibility-based)
+globs: closet/**/*Share*,closet/**/*Invite*,SUPABASE_*SHARE*,SUPABASE_*INVITE*,SUPABASE_FRIENDS_FOLLOW_PRIVACY.sql
+alwaysApply: false
+---
+
+# Deferred: share / invite beyond Friends-only
+
+**Status:** Share and invite remain **accepted friends only** for now.
+
+**Redress** is **not** friends-only — it follows wardrobe / event visibility (`public` | `followers` | `friends` | `private`). Public is the open default; private is never Redressable. Apply `SUPABASE_REDRESS_VISIBILITY_ACCESS.sql`.
+
+## Revisit later (share / invite)
+
+1. Whether followers (non-friends) may invite or receive shares.
+2. Whether public content implies open share targets.
+3. Align client gates with SQL invite / share RPCs.

@@ -247,6 +247,18 @@ struct VisibleOutfitSuggestion: Decodable, Identifiable, Hashable {
     let suggesterUsername: String?
     let suggesterDisplayName: String?
     let suggesterAvatarUrl: String?
+    /// Sent-accepted Redressed grid (optional on recipient inbox RPCs).
+    let recipientUserId: UUID?
+    let recipientUsername: String?
+    let recipientDisplayName: String?
+    let recipientAvatarUrl: String?
+    let preferredWardrobeId: UUID?
+    /// Inbox / event-target metadata (optional on older wardrobe-scoped RPCs).
+    let eventId: UUID?
+    let targetKind: String?
+    let matchesCloset: Bool?
+    let matchesWishlist: Bool?
+    let createdAt: Date?
 
     enum CodingKeys: String, CodingKey {
         case id = "suggestion_id"
@@ -256,6 +268,44 @@ struct VisibleOutfitSuggestion: Decodable, Identifiable, Hashable {
         case suggesterUsername = "suggester_username"
         case suggesterDisplayName = "suggester_display_name"
         case suggesterAvatarUrl = "suggester_avatar_url"
+        case recipientUserId = "recipient_user_id"
+        case recipientUsername = "recipient_username"
+        case recipientDisplayName = "recipient_display_name"
+        case recipientAvatarUrl = "recipient_avatar_url"
+        case preferredWardrobeId = "preferred_wardrobe_id"
+        case eventId = "event_id"
+        case targetKind = "target_kind"
+        case matchesCloset = "matches_closet"
+        case matchesWishlist = "matches_wishlist"
+        case createdAt = "created_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        imageUrl = try c.decodeIfPresent(String.self, forKey: .imageUrl)
+        suggesterUserId = try c.decodeIfPresent(UUID.self, forKey: .suggesterUserId)
+        suggesterUsername = try c.decodeIfPresent(String.self, forKey: .suggesterUsername)
+        suggesterDisplayName = try c.decodeIfPresent(String.self, forKey: .suggesterDisplayName)
+        suggesterAvatarUrl = try c.decodeIfPresent(String.self, forKey: .suggesterAvatarUrl)
+        recipientUserId = try c.decodeIfPresent(UUID.self, forKey: .recipientUserId)
+        recipientUsername = try c.decodeIfPresent(String.self, forKey: .recipientUsername)
+        recipientDisplayName = try c.decodeIfPresent(String.self, forKey: .recipientDisplayName)
+        recipientAvatarUrl = try c.decodeIfPresent(String.self, forKey: .recipientAvatarUrl)
+        preferredWardrobeId = try c.decodeIfPresent(UUID.self, forKey: .preferredWardrobeId)
+        eventId = try c.decodeIfPresent(UUID.self, forKey: .eventId)
+        targetKind = try c.decodeIfPresent(String.self, forKey: .targetKind)
+        matchesCloset = try c.decodeIfPresent(Bool.self, forKey: .matchesCloset)
+        matchesWishlist = try c.decodeIfPresent(Bool.self, forKey: .matchesWishlist)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
+    }
+
+    /// Event / OOTD–targeted Redress (Review Event tab).
+    var isEventTargeted: Bool {
+        if eventId != nil { return true }
+        let kind = (targetKind ?? "none").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return kind == "event" || kind == "ootd"
     }
 
     func asGridOutfit() -> VisibleWardrobeOutfit {
@@ -264,11 +314,24 @@ struct VisibleOutfitSuggestion: Decodable, Identifiable, Hashable {
             name: name,
             imageUrl: imageUrl,
             wornImageUrl: nil,
+            createdAt: createdAt,
             suggesterUserId: suggesterUserId,
             suggesterUsername: suggesterUsername,
             suggesterDisplayName: suggesterDisplayName,
             suggesterAvatarUrl: suggesterAvatarUrl,
             isPendingSuggestion: true
+        )
+    }
+
+    /// Accepted outfit on the recipient’s wardrobe (Redressed grid).
+    func asAcceptedOutfit() -> VisibleWardrobeOutfit {
+        VisibleWardrobeOutfit(
+            id: id,
+            name: name,
+            imageUrl: imageUrl,
+            wornImageUrl: nil,
+            createdAt: createdAt,
+            isPendingSuggestion: false
         )
     }
 }
@@ -402,6 +465,8 @@ struct VisibleOutfitDetail: Decodable, Identifiable, Hashable {
     let wornImageUrl: String?
     let createdAt: Date?
     let itemThumbnails: [VisibleOutfitItemThumb]
+    /// Canvas layout from `outfits.transformation_json` (empty when unset / legacy).
+    let itemTransforms: [SavedOutfitItem]
 
     enum CodingKeys: String, CodingKey {
         case id = "outfit_id"
@@ -410,6 +475,33 @@ struct VisibleOutfitDetail: Decodable, Identifiable, Hashable {
         case wornImageUrl = "worn_image_url"
         case createdAt = "created_at"
         case itemThumbnails = "item_thumbnails"
+        case transformationJson = "transformation_json"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes)
+        imageUrl = try c.decodeIfPresent(String.self, forKey: .imageUrl)
+        wornImageUrl = try c.decodeIfPresent(String.self, forKey: .wornImageUrl)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
+        itemThumbnails = try c.decodeIfPresent([VisibleOutfitItemThumb].self, forKey: .itemThumbnails) ?? []
+        itemTransforms = Self.decodeItemTransforms(from: c)
+    }
+
+    private static func decodeItemTransforms(
+        from c: KeyedDecodingContainer<CodingKeys>
+    ) -> [SavedOutfitItem] {
+        if let items = try? c.decode([SavedOutfitItem].self, forKey: .transformationJson) {
+            return items
+        }
+        if let str = try? c.decode(String.self, forKey: .transformationJson),
+           let data = str.data(using: .utf8),
+           let items = try? JSONDecoder().decode([SavedOutfitItem].self, from: data) {
+            return items
+        }
+        return []
     }
 }
 

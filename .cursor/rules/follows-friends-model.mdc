@@ -1,0 +1,34 @@
+---
+description: Followers / following / friends social model (Schema A)
+globs: closet/**/*.{swift},SUPABASE_FOLLOWS*.sql,SUPABASE_*FRIEND*.sql,SUPABASE_USER_BLOCKS.sql,SUPABASE_FRIENDS_FOLLOW_PRIVACY.sql
+alwaysApply: false
+---
+
+# Follows + Friends
+
+## Tables
+- `follows (follower_id, followee_id)` — directional, instant, no pending
+- `friends` — renamed from `friendships`; `pending` / `accepted` / `declined` / `blocked`
+
+## Rules
+- **Friends ⊂ Followers** — accepted friends always have mutual follows
+- **Add Friend** = follow (upsert) + pending friend request
+- **Accept** ⇒ friends + mutual follows (trigger `friends_ensure_mutual_follows_on_accept`; heal via `ensure_friend_follows`)
+- **Decline / cancel request** = delete pending; keep follows
+- **Unfollow while friends** is not allowed (DB trigger). Client offers **Remove Friend and Unfollow**
+- **Remove Friend** = `remove_friend(other, also_unfollow)` — keep follows, or also unfollow
+- **Block** = clear follows + friend rows both ways, then insert `blocked`
+- Migration: former accepted edges → **follows only**, not friends
+
+## Privacy
+`public` | `followers` (viewer→owner follow; friends included) | `friends` | `private`  
+Helper: `viewer_can_see_owner_visibility(owner, visibility)`  
+New wardrobe / event / OOTD defaults: **Private** (going forward only)  
+Followers/Friends picker options gated by `enablesFriendsAndSharing`  
+Share / invite **access** remains Friends-only (revisit later). Redress follows wardrobe/event visibility (public default; private never) — see `SUPABASE_REDRESS_VISIBILITY_ACCESS.sql`.
+
+## Client
+- Run `SUPABASE_FOLLOWS_AND_FRIENDS.sql` then `SUPABASE_FRIENDS_FOLLOW_PRIVACY.sql` before testing Production social APIs
+- Use `.from("friends")` and `.from("follows")` — not the old accepted-as-follow model
+- Use `WardrobeVisibility.selectableCases` in privacy menus
+- Other-user Friend button labels: **Add Friend** (none) → **Requested** (outgoing pending) → **Pending Request** (incoming pending) → **Friends** (accepted only). Do not treat mutual follows alone as Friends.

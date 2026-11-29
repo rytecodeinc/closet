@@ -440,9 +440,10 @@ struct ReadOnlyItemDetailView: View {
                             HStack {
                                 Text("ATTRIBUTES")
                                     .fontWeight(.semibold)
+                                    .foregroundColor(Color.accentColor)
                                 Spacer()
                                 Image(systemName: isAttributesExpanded ? "minus" : "plus")
-                                    .foregroundColor(.gray)
+                                    .foregroundColor(Color.accentColor)
                                     .font(.caption)
                             }
                             .contentShape(Rectangle())
@@ -469,9 +470,10 @@ struct ReadOnlyItemDetailView: View {
                             HStack {
                                 Text("PAIRS")
                                     .fontWeight(.semibold)
+                                    .foregroundColor(Color.accentColor)
                                 Spacer()
                                 Image(systemName: isPairsExpanded ? "minus" : "plus")
-                                    .foregroundColor(.gray)
+                                    .foregroundColor(Color.accentColor)
                                     .font(.caption)
                             }
                             .contentShape(Rectangle())
@@ -500,9 +502,10 @@ struct ReadOnlyItemDetailView: View {
                             HStack {
                                 Text("OUTFITS")
                                     .fontWeight(.semibold)
+                                    .foregroundColor(Color.accentColor)
                                 Spacer()
                                 Image(systemName: isOutfitsExpanded ? "minus" : "plus")
-                                    .foregroundColor(.gray)
+                                    .foregroundColor(Color.accentColor)
                                     .font(.caption)
                             }
                             .contentShape(Rectangle())
@@ -528,9 +531,10 @@ struct ReadOnlyItemDetailView: View {
                             HStack {
                                 Text("LINKS")
                                     .fontWeight(.semibold)
+                                    .foregroundColor(Color.accentColor)
                                 Spacer()
                                 Image(systemName: isLinksExpanded ? "minus" : "plus")
-                                    .foregroundColor(.gray)
+                                    .foregroundColor(Color.accentColor)
                                     .font(.caption)
                             }
                             .contentShape(Rectangle())
@@ -644,7 +648,9 @@ struct ReadOnlyItemDetailView: View {
     private func shareActiveHeroImage() async {
         if let local = activeShareUIImage {
             await MainActor.run {
-                shareItems = [local]
+                shareItems = [
+                    PhotoStorageEncoder.activityShareItem(for: local, suggestedName: displayName)
+                ]
                 showShareSheet = true
             }
             return
@@ -662,7 +668,9 @@ struct ReadOnlyItemDetailView: View {
                 throw URLError(.cannotDecodeContentData)
             }
             await MainActor.run {
-                shareItems = [image]
+                shareItems = [
+                    PhotoStorageEncoder.activityShareItem(for: image, suggestedName: displayName)
+                ]
                 showShareSheet = true
             }
         } catch {
@@ -948,10 +956,11 @@ private struct VisibleReadOnlyAttributeTextRow: View {
                 .truncationMode(.tail)
             if isTruncated {
                 Image(systemName: "chevron.right")
-                    .foregroundColor(.gray)
+                    .foregroundColor(Color.secondaryAccent)
                     .font(.caption)
             }
         }
+        .font(.subheadline)
         .background(
             GeometryReader { geometry in
                 Color.clear
@@ -976,7 +985,7 @@ private struct VisibleReadOnlyAttributeTextRow: View {
 
     private func updateTruncation(rowWidth: CGFloat) {
         guard rowWidth > 0 else { return }
-        let font = UIFont.preferredFont(forTextStyle: .body)
+        let font = UIFont.preferredFont(forTextStyle: .subheadline)
         let titleWidth = (title as NSString).size(withAttributes: [.font: font]).width
         let textWidth = (text as NSString).size(withAttributes: [.font: font]).width
         let availableWithoutChevron = rowWidth - titleWidth

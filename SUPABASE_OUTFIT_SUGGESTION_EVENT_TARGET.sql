@@ -404,9 +404,8 @@ BEGIN
     v_existing_has_wearing := public.event_has_wearing_wardrobe(v_existing_ootd_id);
   END IF;
 
-  -- Synthetic OOTD only for friends (or when a visible OOTD already exists for today).
-  IF public.viewer_is_friend_of(p_recipient_id) OR v_existing_ootd_id IS NOT NULL THEN
-    RETURN QUERY
+  -- Synthetic OOTD for any viewer who can Redress (public by default when none exists).
+  RETURN QUERY
     SELECT
       v_existing_ootd_id AS event_id,
       'Outfit of the Day'::text AS name,
@@ -415,7 +414,7 @@ BEGIN
         WHEN v_existing_ootd_id IS NOT NULL THEN (
           SELECT e.visibility FROM public.events e WHERE e.id = v_existing_ootd_id
         )
-        ELSE 'friends'::text
+        ELSE 'public'::text
       END AS visibility,
       (v_today::timestamp AT TIME ZONE v_tz) AS start_date,
       (v_today::timestamp AT TIME ZONE v_tz) AS end_date,
@@ -436,7 +435,6 @@ BEGIN
             OR s.proposed_date IS NOT DISTINCT FROM v_today
           )
       ) AS has_viewer_pending_suggestion;
-  END IF;
 END;
 $$;
 
@@ -1068,8 +1066,8 @@ BEGIN
   WHERE id = p_suggestion_id;
 
   SELECT coalesce(
-    nullif(trim(up.display_name), ''),
     nullif(trim(up.username), ''),
+    nullif(trim(up.display_name), ''),
     'Someone'
   )
   INTO v_recipient_label
@@ -1080,7 +1078,10 @@ BEGIN
   VALUES (
     v_row.suggester_user_id,
     CASE WHEN v_accept THEN 'outfit_suggestion_accepted' ELSE 'outfit_suggestion_declined' END,
-    v_recipient_label || CASE WHEN v_accept THEN ' accepted your Redress' ELSE ' declined your Redress' END,
+    CASE
+      WHEN v_accept THEN 'You redressed ' || v_recipient_label
+      ELSE v_recipient_label || ' declined your redress request'
+    END,
     NULL,
     jsonb_build_object(
       'suggestion_id', v_row.id::text,
@@ -1115,8 +1116,8 @@ BEGIN
   WHERE up.user_id = NEW.suggester_user_id;
 
   v_label := coalesce(
-    nullif(trim(v_suggester_display), ''),
     nullif(trim(v_suggester_username), ''),
+    nullif(trim(v_suggester_display), ''),
     'Someone'
   );
 

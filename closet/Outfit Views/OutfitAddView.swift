@@ -70,12 +70,16 @@ struct OutfitAddView: View {
     let redressRecipient: PublicUserProfile?
     /// When set with `redressRecipient`, Redress submit updates this pending suggestion.
     let editingSuggestionId: UUID?
+    /// Loads canvas transforms from this suggestion without updating it on send (e.g. item-deleted recovery).
+    let seedSuggestionId: UUID?
     /// Wardrobe used to load suggestion detail thumbs while editing a pending Redress.
     let editingSuggestionWardrobeId: UUID?
     /// Seeded from pending detail so Edit can push without waiting on network.
     let editingProposedName: String?
     let editingProposedNotes: String?
     let editingItemThumbnails: [VisibleOutfitItemThumb]
+    /// Canvas layout from source outfit / pending suggestion seed.
+    let editingItemTransforms: [SavedOutfitItem]
     var onRedressSent: (() -> Void)? = nil
 
     /// When set (Closet/Wishlist tab path), “View Existing” duplicate appends `.outfitDetail` instead of nested `item:`.
@@ -157,6 +161,9 @@ struct OutfitAddView: View {
 
     @State private var didApplyPreselectedItem = false
     @State private var didLoadEditingSuggestion = false
+    /// When set (new Redress seeded from an existing outfit), Send stays disabled until
+    /// the item set differs — recipient closet rejects duplicate item combinations.
+    @State private var redressBaselineItemIds: Set<UUID>?
 
     @State private var attributeOutfitDraft: Outfit?
     @State private var attributesSheet: OutfitAttributesSectionView.Sheet?
@@ -193,10 +200,12 @@ struct OutfitAddView: View {
         self.wardrobeMembershipOnSave = wardrobeMembershipOnSave
         self.redressRecipient = nil
         self.editingSuggestionId = nil
+        self.seedSuggestionId = nil
         self.editingSuggestionWardrobeId = nil
         self.editingProposedName = nil
         self.editingProposedNotes = nil
         self.editingItemThumbnails = []
+        self.editingItemTransforms = []
         _selectedWardrobe = State(initialValue: initialWardrobe)
         self.preselectedItemURI = nil
         self.preselectedRedressItem = nil
@@ -222,10 +231,12 @@ struct OutfitAddView: View {
         self.wardrobeMembershipOnSave = wardrobeMembershipOnSave
         self.redressRecipient = nil
         self.editingSuggestionId = nil
+        self.seedSuggestionId = nil
         self.editingSuggestionWardrobeId = nil
         self.editingProposedName = nil
         self.editingProposedNotes = nil
         self.editingItemThumbnails = []
+        self.editingItemTransforms = []
         _selectedWardrobe = State(initialValue: initialWardrobe)
         self.preselectedItemURI = preselectedItemURI
         self.preselectedRedressItem = nil
@@ -241,10 +252,12 @@ struct OutfitAddView: View {
         preselectedWardrobeType: String = "closet",
         preselectedWardrobeId: UUID? = nil,
         editingSuggestionId: UUID? = nil,
+        seedSuggestionId: UUID? = nil,
         editingSuggestionWardrobeId: UUID? = nil,
         editingProposedName: String? = nil,
         editingProposedNotes: String? = nil,
         editingItemThumbnails: [VisibleOutfitItemThumb] = [],
+        editingItemTransforms: [SavedOutfitItem] = [],
         preselectedEventBinding: RedressEventBinding? = nil,
         sessionID: UUID = UUID(),
         onRedressSent: (() -> Void)? = nil,
@@ -256,10 +269,12 @@ struct OutfitAddView: View {
         self.wardrobeMembershipOnSave = nil
         self.redressRecipient = redressRecipient
         self.editingSuggestionId = editingSuggestionId
+        self.seedSuggestionId = seedSuggestionId
         self.editingSuggestionWardrobeId = editingSuggestionWardrobeId
         self.editingProposedName = editingProposedName
         self.editingProposedNotes = editingProposedNotes
         self.editingItemThumbnails = editingItemThumbnails
+        self.editingItemTransforms = editingItemTransforms
         self.onRedressSent = onRedressSent
         _selectedWardrobe = State(initialValue: nil)
         self.preselectedItemURI = nil
@@ -374,7 +389,10 @@ struct OutfitAddView: View {
                 guard !isRedressMode else {
                     // Defer Core Data / network work until after the navigation push finishes.
                     Task { @MainActor in
-                        if editingSuggestionId != nil, !didLoadEditingSuggestion {
+                        let shouldSeedSuggestion = editingSuggestionId != nil
+                            || seedSuggestionId != nil
+                            || !editingItemThumbnails.isEmpty
+                        if shouldSeedSuggestion, !didLoadEditingSuggestion {
                             didLoadEditingSuggestion = true
                             applyEditingSuggestionSeed()
                             await refineEditingSuggestionTransforms()
@@ -583,9 +601,10 @@ struct OutfitAddView: View {
                     HStack {
                         Text("ITEMS")
                             .fontWeight(.semibold)
+                            .foregroundColor(Color.accentColor)
                         Spacer()
                         Image(systemName: itemsSectionHeaderIconName)
-                            .foregroundColor(.gray)
+                            .foregroundColor(Color.accentColor)
                             .font(.caption)
                     }
                     .contentShape(Rectangle())
@@ -616,9 +635,10 @@ struct OutfitAddView: View {
                         HStack {
                             Text("ATTRIBUTES")
                                 .fontWeight(.semibold)
+                                .foregroundColor(Color.accentColor)
                             Spacer()
                             Image(systemName: isAttributesSectionExpanded ? "minus" : "plus")
-                                .foregroundColor(.gray)
+                                .foregroundColor(Color.accentColor)
                                 .font(.caption)
                         }
                         .contentShape(Rectangle())
@@ -657,9 +677,10 @@ struct OutfitAddView: View {
                         HStack {
                             Text("EVENTS")
                                 .fontWeight(.semibold)
+                                .foregroundColor(Color.accentColor)
                             Spacer()
                             Image(systemName: isEventsSectionExpanded ? "minus" : "plus")
-                                .foregroundColor(.gray)
+                                .foregroundColor(Color.accentColor)
                                 .font(.caption)
                         }
                         .contentShape(Rectangle())
@@ -735,7 +756,7 @@ struct OutfitAddView: View {
                     ToolbarItem(placement: .principal) {
                         redressPrincipalTitle
                     }
-                    if !redressCanvasItems.isEmpty {
+                    if canShowSendRedressToolbarButton {
                         ToolbarItem(placement: .topBarTrailing) {
                             sendRedressToolbarButton
                         }
@@ -836,9 +857,9 @@ struct OutfitAddView: View {
                     clearRedressItems()
                 }
             } message: {
-                Text("Remove all items from this Redress?")
+                Text("Remove all items?")
             }
-            .alert("Send Redress?", isPresented: $showingSendRedressConfirm) {
+            .alert("Send?", isPresented: $showingSendRedressConfirm) {
                 Button("Cancel", role: .cancel) {}
                 Button("Send") {
                     submitRedressSuggestion()
@@ -846,7 +867,7 @@ struct OutfitAddView: View {
             } message: {
                 Text(sendRedressConfirmMessage)
             }
-        .alert("Redress Sent", isPresented: $showingRedressSentAlert) {
+        .alert("Sent", isPresented: $showingRedressSentAlert) {
             Button("OK") {
                 onRedressSent?()
                 discardAttributeOutfitDraftIfNeeded()
@@ -855,11 +876,11 @@ struct OutfitAddView: View {
         } message: {
             Text(
                 editingSuggestionId == nil
-                    ? "Your Redress was sent to \(redressRecipient?.username ?? redressRecipient?.displayName ?? "this user")."
-                    : "Your Redress was updated for \(redressRecipient?.username ?? redressRecipient?.displayName ?? "this user")."
+                    ? "Sent to \(redressRecipient?.username ?? redressRecipient?.displayName ?? "this user")."
+                    : "Updated for \(redressRecipient?.username ?? redressRecipient?.displayName ?? "this user")."
             )
         }
-            .alert("Couldn't Send Redress", isPresented: redressSendErrorPresented) {
+            .alert("Couldn't send", isPresented: redressSendErrorPresented) {
                 Button("OK", role: .cancel) { redressSendError = nil }
             } message: {
                 Text(redressSendError ?? "")
@@ -1285,18 +1306,44 @@ struct OutfitAddView: View {
             return " for \(redressEventBinding.displayName)"
         }()
         if editingSuggestionId == nil {
-            return "Send this Redress to \(display)\(eventPart)?"
+            return "Send to \(display)\(eventPart)?"
         }
-        return "Update your pending Redress for \(display)\(eventPart)?"
+        return "Update your pending request for \(display)\(eventPart)?"
+    }
+
+    /// Show Send whenever the canvas has items (may still be disabled until composition changes).
+    private var canShowSendRedressToolbarButton: Bool {
+        !redressCanvasItems.isEmpty
+    }
+
+    private var currentRedressItemIds: Set<UUID> {
+        Set(redressCanvasItems.map(\.item.id))
+    }
+
+    /// New outfit-seeded Redress must change the item set before send (duplicate closet outfits blocked).
+    private var hasRedressCompositionChangedFromBaseline: Bool {
+        guard let baseline = redressBaselineItemIds else { return true }
+        return currentRedressItemIds != baseline
+    }
+
+    private var canSendRedress: Bool {
+        !redressCanvasItems.isEmpty
+            && !isSendingRedress
+            && hasRedressCompositionChangedFromBaseline
     }
 
     private var sendRedressToolbarButton: some View {
         Button("Send") {
             showingSendRedressConfirm = true
         }
-        .disabled(redressCanvasItems.isEmpty || isSendingRedress)
-        .opacity(redressCanvasItems.isEmpty || isSendingRedress ? 0.5 : 1)
-        .accessibilityLabel("Send Redress")
+        .disabled(!canSendRedress)
+        .opacity(canSendRedress ? 1 : 0.5)
+        .accessibilityLabel("Send")
+        .accessibilityHint(
+            hasRedressCompositionChangedFromBaseline
+                ? "Sends this redress request"
+                : "Change at least one item before sending"
+        )
     }
 
     private var canUndoCanvas: Bool {
@@ -1678,32 +1725,50 @@ struct OutfitAddView: View {
             return
         }
 
+        var transformsByItemId: [UUID: SavedOutfitItem] = [:]
+        for saved in editingItemTransforms {
+            guard let id = UUID(uuidString: saved.itemID) else { continue }
+            transformsByItemId[id] = saved
+        }
         let seedType = preselectedRedressWardrobeType
         let seedWardrobeId = preselectedRedressWardrobeId ?? editingSuggestionWardrobeId
         redressCanvasItems = thumbs.enumerated().map { index, thumb in
-            RedressCanvasItem(
+            let saved = transformsByItemId[thumb.id]
+            let type: String = {
+                if let raw = saved?.sourceWardrobeType?.lowercased() {
+                    return raw == "wishlist" ? "wishlist" : "closet"
+                }
+                return seedType
+            }()
+            return RedressCanvasItem(
                 item: VisibleWardrobeItem(
                     id: thumb.id,
                     name: thumb.name,
                     thumbnailUrl: thumb.thumbnailUrl,
                     imageUrl: thumb.thumbnailUrl
                 ),
-                sourceWardrobeType: seedType,
-                sourceWardrobeId: seedWardrobeId,
-                sourceWardrobeName: nil,
-                position: center,
+                sourceWardrobeType: type,
+                sourceWardrobeId: saved?.sourceWardrobeId.flatMap(UUID.init(uuidString:)) ?? seedWardrobeId,
+                sourceWardrobeName: saved?.sourceWardrobeName,
+                position: saved.map { CGPoint(x: $0.positionX, y: $0.positionY) } ?? center,
                 displaySize: RedressCanvasItem.defaultDisplaySize(canvasSize: squareSize),
-                scale: 1,
-                rotation: 0,
-                zIndex: index
+                scale: saved?.scale ?? 1,
+                rotation: saved?.rotation ?? 0,
+                zIndex: saved?.zIndex ?? index
             )
+        }
+        // New compose from an existing outfit — require item-set change before Send.
+        if editingSuggestionId == nil, seedSuggestionId == nil {
+            redressBaselineItemIds = Set(thumbs.map(\.id))
+        } else {
+            redressBaselineItemIds = nil
         }
         isItemsSectionExpanded = true
     }
 
     /// Applies saved canvas transforms after seed is visible.
     private func refineEditingSuggestionTransforms() async {
-        guard let suggestionId = editingSuggestionId else { return }
+        guard let suggestionId = editingSuggestionId ?? seedSuggestionId else { return }
 
         do {
             let record = try await supabaseService.fetchOutfitSuggestionForMaterialization(
@@ -1744,7 +1809,10 @@ struct OutfitAddView: View {
                 }
 
                 // If seed was empty, build from transforms + record item ids.
-                if redressCanvasItems.isEmpty {
+                // Skip for item-deleted recovery (`seedSuggestionId` only) — remaining thumbs
+                // already define the canvas; deleted items must not be re-added.
+                if redressCanvasItems.isEmpty,
+                   editingSuggestionId != nil || seedSuggestionId == nil {
                     let fromTransforms = record.transformationSavedItems().compactMap { UUID(uuidString: $0.itemID) }
                     let orderedIds = fromTransforms.isEmpty ? record.itemIds : fromTransforms
                     redressCanvasItems = orderedIds.enumerated().map { index, itemId in
@@ -2060,6 +2128,8 @@ struct OutfitAddView: View {
     }
 
     private func submitRedressSuggestion() {
+        guard AppEnvironment.capabilities.enablesCloudSync,
+              AppEnvironment.capabilities.enablesFriendsAndSharing else { return }
         guard let recipient = redressRecipient,
               let suggesterId = authSession.userId else { return }
         guard !redressCanvasItems.isEmpty else { return }
@@ -2203,7 +2273,7 @@ struct OutfitAddView: View {
 }
 
 // MARK: - Saved Outfit Item Model (for JSON encoding)
-struct SavedOutfitItem: Codable {
+struct SavedOutfitItem: Codable, Hashable {
     let itemID: String
     let positionX: CGFloat
     let positionY: CGFloat

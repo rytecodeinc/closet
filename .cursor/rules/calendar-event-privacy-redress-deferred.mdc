@@ -12,8 +12,11 @@ Event-targeted Redress listing uses public/friends only (`get_redress_target_eve
 ## Locked meanings (event `visibility`)
 
 - **Private** — Host-only on profile. Host’s event does **not** appear on any guest’s profile. Inviting guests is allowed without changing this. **Never** appears in Redress EVENTS sheet.
+- **Followers** — Host’s event shows on the host profile to people who follow the host (friends included via Friends ⊂ Followers).
 - **Friends** — Host’s event shows on the **host** profile to the host’s friends **and** friends of accepted guests (friends-of-guests still incomplete on strip).
 - **Public** — Broader profile visibility (anyone viewing the host profile).
+
+Redress **access** follows the four visibility levels (public default; private never listed). Apply `SUPABASE_REDRESS_VISIBILITY_ACCESS.sql`.
 
 ## Still needed
 

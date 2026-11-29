@@ -49,6 +49,7 @@ DROP FUNCTION IF EXISTS public.get_viewer_outfit_suggestions_for_wardrobe(uuid, 
 DROP FUNCTION IF EXISTS public.get_recipient_outfit_suggestions_for_wardrobe(uuid);
 
 -- Returns true when every item in p_item_ids belongs to p_recipient and is redress-accessible to auth.uid().
+-- Access follows wardrobe visibility (public / followers / friends); private never.
 CREATE OR REPLACE FUNCTION public.redress_item_ids_are_valid(
   p_recipient_id uuid,
   p_item_ids uuid[]
@@ -59,54 +60,22 @@ STABLE
 SECURITY DEFINER
 SET search_path = public AS
 $$
-  WITH viewer AS (
-    SELECT auth.uid() AS uid
-  ),
-  recipient_allowed AS (
-    SELECT up.user_id
-    FROM public.user_profiles up
-    WHERE up.user_id = p_recipient_id
-      AND COALESCE(up.allow_outfit_suggestions, true) = true
-  ),
-  viewer_blocked AS (
-    SELECT 1
-    FROM public.friendships f
-    CROSS JOIN viewer v
-    WHERE v.uid IS NOT NULL
-      AND f.status = 'blocked'
-      AND (
-        (f.user_id = v.uid AND f.friend_user_id = p_recipient_id)
-        OR (f.friend_user_id = v.uid AND f.user_id = p_recipient_id)
-      )
-  ),
-  viewer_is_friend AS (
-    SELECT EXISTS (
-      SELECT 1
-      FROM public.friendships f
-      CROSS JOIN viewer v
-      WHERE v.uid IS NOT NULL
-        AND f.status = 'accepted'
-        AND (
-          (f.user_id = v.uid AND f.friend_user_id = p_recipient_id)
-          OR (f.friend_user_id = v.uid AND f.user_id = p_recipient_id)
-        )
-    ) AS value
-  ),
-  allowed_wardrobe_ids AS (
+  WITH allowed_wardrobe_ids AS (
     SELECT w.id
     FROM public.wardrobes w
-    CROSS JOIN viewer v
-    CROSS JOIN recipient_allowed r
-    CROSS JOIN viewer_is_friend f
-    WHERE v.uid IS NOT NULL
-      AND v.uid <> p_recipient_id
-      AND NOT EXISTS (SELECT 1 FROM viewer_blocked)
+    WHERE auth.uid() IS NOT NULL
+      AND auth.uid() <> p_recipient_id
+      AND NOT public.viewer_is_blocked_with(p_recipient_id)
+      AND EXISTS (
+        SELECT 1
+        FROM public.user_profiles up
+        WHERE up.user_id = p_recipient_id
+          AND COALESCE(up.allow_outfit_suggestions, true) = true
+      )
       AND w.user_id = p_recipient_id
       AND COALESCE(w.is_soft_deleted, false) = false
-      AND (
-        w.visibility = 'public'
-        OR (f.value AND w.visibility = 'friends')
-      )
+      AND public.viewer_can_see_owner_visibility(p_recipient_id, w.visibility)
+      AND lower(coalesce(w.visibility, 'private')) <> 'private'
   ),
   requested_items AS (
     SELECT unnest(p_item_ids) AS item_id
@@ -311,7 +280,7 @@ GRANT EXECUTE ON FUNCTION public.find_recipient_duplicate_outfit(uuid, text) TO 
 
 DROP FUNCTION IF EXISTS public.get_redress_outfit_detail(uuid, uuid, uuid);
 
--- Read-only outfit detail when viewer is composing Redress for p_recipient_id (public or friends wardrobes).
+-- Read-only outfit detail when viewer is composing Redress for p_recipient_id (visibility-aware wardrobes).
 CREATE OR REPLACE FUNCTION public.get_redress_outfit_detail(
   p_recipient_id uuid,
   p_outfit_id uuid,
@@ -324,7 +293,8 @@ RETURNS TABLE (
   image_url text,
   worn_image_url text,
   created_at timestamptz,
-  item_thumbnails jsonb
+  item_thumbnails jsonb,
+  transformation_json jsonb
 )
 LANGUAGE sql
 SECURITY DEFINER
@@ -369,7 +339,14 @@ $$
           AND COALESCE(i.is_draft, false) = false
       ),
       '[]'::jsonb
-    ) AS item_thumbnails
+    ) AS item_thumbnails,
+    CASE
+      WHEN o.transformation_json IS NULL THEN '[]'::jsonb
+      WHEN jsonb_typeof(o.transformation_json::jsonb) = 'array' THEN o.transformation_json::jsonb
+      WHEN jsonb_typeof(o.transformation_json::jsonb) = 'string' THEN
+        COALESCE((o.transformation_json::jsonb #>> '{}')::jsonb, '[]'::jsonb)
+      ELSE '[]'::jsonb
+    END AS transformation_json
   FROM public.outfits o
   WHERE o.id = p_outfit_id
     AND o.user_id = p_recipient_id
@@ -708,8 +685,8 @@ BEGIN
   WHERE up.user_id = NEW.suggester_user_id;
 
   v_label := coalesce(
-    nullif(trim(v_suggester_display), ''),
     nullif(trim(v_suggester_username), ''),
+    nullif(trim(v_suggester_display), ''),
     'Someone'
   );
 

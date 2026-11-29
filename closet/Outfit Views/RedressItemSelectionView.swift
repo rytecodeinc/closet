@@ -92,7 +92,7 @@ struct RedressItemSelectionView: View {
     private var selectableWardrobes: [VisibleWardrobe] {
         wardrobes.filter { wardrobe in
             switch wardrobe.wardrobeVisibility {
-            case .public, .friends:
+            case .public, .followers, .friends:
                 return true
             case .private:
                 return false
@@ -140,6 +140,21 @@ struct RedressItemSelectionView: View {
                         .multilineTextAlignment(.center)
                         .padding()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if selectableWardrobes.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "person.2.slash")
+                            .font(.system(size: 40))
+                            .foregroundStyle(.secondary)
+                        Text("No wardrobes available")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                        Text("No shared wardrobes are available for Redress. Private wardrobes can’t be used.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if selectedWardrobe == nil {
                     Text("Please select a wardrobe")
                         .foregroundStyle(.secondary)
@@ -323,6 +338,9 @@ struct RedressItemSelectionView: View {
 
     /// Prefer the browsing-source wardrobe when present; keep Closet/Wishlist segment in sync.
     private func applyInitialWardrobePreference() {
+        // Wait until the first fetch finishes — onAppear can run before `.task` populates `wardrobes`.
+        guard !isLoadingWardrobes else { return }
+
         // Only seed once — re-running after a user pick (e.g. `.task` restart) must not stomp selection.
         guard !didApplyInitialWardrobePreference else {
             if selectedWardrobe == nil {
@@ -332,8 +350,9 @@ struct RedressItemSelectionView: View {
         }
         didApplyInitialWardrobePreference = true
 
+        // Prefer among selectable (non-private) wardrobes — same set the picker shows.
         if let initialId = initialWardrobeId,
-           let match = wardrobes.first(where: { $0.id == initialId }) {
+           let match = selectableWardrobes.first(where: { $0.id == initialId }) {
             let matchSegment: OutfitItemTypeSegment = match.wardrobeType == "wishlist" ? .wishlist : .closet
             if itemTypeSegment != matchSegment {
                 itemTypeSegment = matchSegment
@@ -493,7 +512,7 @@ private struct RedressWardrobeSelectionView: View {
                             Spacer(minLength: 0)
                             if selectedWardrobe?.id == wardrobe.id {
                                 Image(systemName: "checkmark")
-                                    .foregroundStyle(.blue)
+                                    .foregroundStyle(Color.secondaryAccent)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -513,6 +532,7 @@ private struct RedressItemGridCell: View {
     let isOnCanvas: Bool
 
     var body: some View {
+        // Match ItemGridView Closet/Wishlist selection chrome.
         GeometryReader { geo in
             ZStack {
                 Color(red: 247 / 255, green: 247 / 255, blue: 247 / 255)
@@ -530,16 +550,35 @@ private struct RedressItemGridCell: View {
                 } else {
                     Image(systemName: "photo").foregroundStyle(.secondary)
                 }
-
-                if isOnCanvas {
-                    Color.black.opacity(0.25)
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.white)
-                }
             }
             .frame(width: geo.size.width, height: geo.size.width)
             .clipped()
+            .overlay {
+                if isOnCanvas {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.35))
+                }
+            }
+            .overlay {
+                if isOnCanvas {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Image(systemName: "checkmark.circle")
+                                .foregroundColor(.white)
+                                .background(
+                                    Circle()
+                                        .fill(Color.secondaryAccent)
+                                        .padding(2)
+                                )
+                                .font(.system(size: 22))
+                                .shadow(radius: 1)
+                                .padding(8)
+                        }
+                    }
+                }
+            }
         }
         .aspectRatio(1, contentMode: .fit)
     }
